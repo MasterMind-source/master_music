@@ -843,6 +843,7 @@ test("Desktop IPC: disk-authoritative threads, isolated deletion and a settled m
   await assert.rejects(call(id, "deleteProject", { projectId: forkId, confirmDeleteProject: true }), /project_confirmation_required/);
   await call(id, "deleteThread", firstId); // the source lease was released, so disk-only retirement can acquire it
   await absent(path.dirname(firstHistory));
+  assert.ok(existsSync(path.join(root, "desktop-project-ref")));
   const replacement = await call(id, "deleteThread", secondId);
   assert.equal(replacement.threads.length, 1);
   assert.equal(replacement.defaultThreadId, replacement.activeThreadId);

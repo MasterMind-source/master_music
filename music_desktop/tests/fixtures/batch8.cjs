@@ -18,8 +18,7 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     await wait(query(selector) + " && !" + query(selector) + ".disabled");
     await js(query(selector) + ".click()");
   };
-  const workspace = "JSON.parse(localStorage.getItem('music-workspace'))";
-  const active = "(" + workspace + ".active || " + workspace + ".tasks[0].id)";
+  const active = "document.querySelector('main[data-project-id]')?.dataset.projectId";
   await wait("!!" + query(".run-trigger"));
   const id = await js(active);
   const call = code => js(`(async()=>{const d=window.desktop,id='${id}';${code}})()`);

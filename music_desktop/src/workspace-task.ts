@@ -54,6 +54,7 @@ export type SavedTask = Omit<Task, "creationMode"> & { creationMode?: CreationMo
 
 export type ThreadState = Omit<Task, "id" | "projectId" | "title" | "customTitle" |
   "projectName" | "archived" | "pinned" | "queue"> & ThreadHistoryMarkers & { queue: QueuedMessage[] };
+export type ThreadDraftState = Omit<ThreadState, keyof ThreadHistoryMarkers>;
 export const defaultGroup: Group = { id: "default", title: "我的音乐" };
 
 export function recoveredQueue(items: QueuedMessage[] = []) {
@@ -105,7 +106,9 @@ export function readWorkspaceCache(cache?: WorkspaceCache): {
     .map((task: SavedTask) => ({ ...task, projectId: defaultGroup.id })) : [] };
 }
 
-export function cacheWorkspace(workspace: ThreadWorkspace, cache?: WorkspaceCache) {
+export function cacheWorkspace(workspace: Pick<ThreadWorkspace, "groups" | "activeProjectId"> & {
+  projects: Pick<ThreadWorkspace["projects"][number], "project" | "activeThreadId">[];
+}, cache?: WorkspaceCache) {
   try {
     cache?.setItem(workspaceKey, JSON.stringify({
       version: 1, activeProjectId: workspace.activeProjectId, groups: workspace.groups,
@@ -136,14 +139,14 @@ export function vocalRetuneDraft(draft: string): Pick<Task, "draft" | "vocalTask
   return { draft: draft.trim() ? draft : vocalRetuneOption.prompt, vocalTask: vocalRetuneOption.id, chatMode: "edit" };
 }
 
-export function restoreBlueprint(task: Task, submission: BlueprintSubmission): Task {
+export function restoreBlueprint<T extends Task>(task: T, submission: BlueprintSubmission): T {
   if (!canRestoreBlueprint(task))
     return { ...task, blueprintRecovery: [...(task.blueprintRecovery ?? []), submission] };
   return { ...task, draft: submission.text, blueprint: submission.fields, blueprintEnabled: true,
     chatMode: submission.readOnly ? "ask" : task.chatMode };
 }
 
-export function settleBlueprint(task: Task, key: string, recover: boolean): Task {
+export function settleBlueprint<T extends Task>(task: T, key: string, recover: boolean): T {
   if (task.inFlightBlueprint?.key !== key) return task;
   const next = { ...task, inFlightBlueprint: undefined };
   return recover ? restoreBlueprint(next, task.inFlightBlueprint.submission) : next;

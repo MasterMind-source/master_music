@@ -13,7 +13,7 @@ const json = async file => JSON.parse(await fs.readFile(file, "utf8"));
 async function fixture(t) {
   const { openTask } = await import("../build/runtime/session.mjs");
   const base = await tempDirectory("music-history-");
-  const root = path.join(base, "task");
+  const root = path.join(base, randomUUID());
   const open = () => openTask(root, runtime, process.execPath);
   let task = await open();
   t.after(async () => {
@@ -170,7 +170,7 @@ test("version history preserves manual edits and restore refreshes the live snap
   const system = requests.at(-1).messages[0];
   const isSnapshot = text => text.startsWith("工程快照（来自编辑器）");
   const priorSnapshots = requests.at(-1).messages.map(wireText).filter(isSnapshot);
-  const history = path.join(root, "desktop-chat.json");
+  const history = path.join(root, "threads", task.getSyncState().threadId, "desktop-chat.json");
   const prefix = await fs.readFile(history);
   const { project } = await task.restoreVersion(items[1].id, items[0].revision);
   assert.deepEqual(await fs.readFile(history), prefix);

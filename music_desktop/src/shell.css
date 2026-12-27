@@ -1380,3 +1380,15 @@
 .vocal-record-takes li { border-radius: 6px; background: var(--bg-subtle); }
 .vocal-record-takes li:has(input:checked) { box-shadow: inset 0 0 0 1px var(--line-strong); }
 .vocal-record-error { border: 1px solid var(--warn-border); border-radius: 6px; background: var(--warn-bg); color: var(--warn-ink); }
+
+.thread-picker {position:relative;min-width:0;max-width:150px}
+.thread-picker > summary {display:flex;align-items:center;gap:4px;width:auto;cursor:pointer;padding:4px;font-size:12px}
+.thread-picker > summary > span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.thread-picker > summary > svg {flex:none}
+.thread-picker-list {display:grid;max-height:200px;overflow:auto;border-block:1px solid var(--line);margin-block:4px}
+.thread-picker-list [aria-current=page] {background:var(--bg-hover);font-weight:600}
+.thread-picker > div {min-width:168px}
+.thread-picker form {display:grid;gap:4px}
+.thread-picker input {min-width:0;width:100%}
+.thread-readonly {margin:0;padding:6px 12px;color:var(--warn-ink);background:var(--warn-bg);font-size:12px}
+.studio-content {display:contents}

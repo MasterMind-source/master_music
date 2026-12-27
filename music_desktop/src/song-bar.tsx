@@ -48,8 +48,8 @@ function SongInfo({ id, close, disabled }: { id: string; close: () => void; disa
   </dialog>;
 }
 
-export function SongBar({ id, summary, title = "未命名曲目", threadStatus, disabled, frozen, refresh, openHistory }: {
-  id: string; summary?: Summary; title?: string; threadStatus?: string;
+export function SongBar({ id, summary, title = "未命名曲目", disabled, frozen, refresh, openHistory }: {
+  id: string; summary?: Summary; title?: string;
   disabled: boolean; frozen: boolean; refresh: () => void; openHistory: () => void;
 }) {
   const [draft, edit] = useState<{ name: string; revision: number }>();
@@ -88,7 +88,6 @@ export function SongBar({ id, summary, title = "未命名曲目", threadStatus, 
         onClick={() => summary && edit({ name: title, revision: summary.revision })}>
         <span>{title}</span><Icon name="compose" size={14}/>
       </button>}
-      {threadStatus && <span className="thread-title" title={threadStatus}>{threadStatus}</span>}
     </div>
     <button type="button" className="song-info-trigger" aria-haspopup="dialog" aria-expanded={panel} disabled={!summary}
       onClick={() => show(true)}>歌曲信息</button>
@@ -98,4 +97,54 @@ export function SongBar({ id, summary, title = "未命名曲目", threadStatus, 
     </button>
     {panel && createPortal(<SongInfo id={id} disabled={disabled} close={() => show(false)}/>, document.body)}
   </div>;
+}
+
+type ThreadItem = { id: string; title: string; archived?: boolean };
+type ThreadAction = "archive" | "restore" | "delete";
+
+export function ThreadMenu({ active, title, threads, disabled, projectArchived, pending, onSelect, onNew, onRename, onAction }: {
+  active: string; title: string; threads: ThreadItem[]; disabled: boolean; projectArchived: boolean; pending: boolean;
+  onSelect: (id: string) => void; onNew: () => void; onRename: (title: string) => void;
+  onAction: (id: string, action: ThreadAction) => void;
+}) {
+  const [renameId, rename] = useState("");
+  const menu = useRef<HTMLDetailsElement>(null);
+  const selected = threads.find(t => t.id === active);
+  function close() {
+    if (menu.current) menu.current.open = false;
+    menu.current?.querySelector("summary")?.focus();
+  }
+  function invoke(action: () => void) { close(); action(); }
+  return <details className="thread-menu thread-picker" ref={menu} onToggle={e => {
+    if (!e.currentTarget.open) rename("");
+  }}>
+    <summary aria-label={`切换对话 · ${title}`} title={title}>
+      <span>{title}{selected?.archived && " · 已归档"}</span><Icon name="down" size={12}/>
+    </summary>
+    <div>
+      <button type="button" disabled={disabled || projectArchived || pending} onClick={() => invoke(onNew)}>新建对话</button>
+      <div className="thread-picker-list" aria-label="作品对话">
+        {threads.map(thread => <button key={thread.id} type="button" disabled={disabled}
+          aria-current={thread.id === active ? "page" : undefined}
+          onClick={() => invoke(() => onSelect(thread.id))}>
+          {thread.title}{thread.archived && " · 已归档"}
+        </button>)}
+      </div>
+      {renameId === active ? <form onSubmit={event => {
+        event.preventDefault();
+        const name = String(new FormData(event.currentTarget).get("title")).trim();
+        if (name && !disabled && !projectArchived) invoke(() => onRename(name));
+      }}>
+        <input name="title" autoFocus aria-label="对话名称" defaultValue={title} maxLength={100} required/>
+        <button disabled={disabled || projectArchived}>保存名称</button>
+      </form> : <button type="button" disabled={disabled || projectArchived} onClick={() => rename(active)}>重命名对话</button>}
+      {selected?.archived ?
+        <button type="button" disabled={disabled || projectArchived || pending}
+          onClick={() => invoke(() => onAction(active, "restore"))}>恢复对话</button> :
+        <button type="button" disabled={disabled || projectArchived || pending}
+          onClick={() => invoke(() => onAction(active, "archive"))}>归档对话</button>}
+      <button type="button" disabled={disabled || projectArchived || pending}
+        onClick={() => invoke(() => onAction(active, "delete"))}>删除对话</button>
+    </div>
+  </details>;
 }

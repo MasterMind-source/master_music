@@ -161,10 +161,11 @@ test("whitelist package moves, reimports and renders offline without the origina
   await task.importSample(null, src, 0, (await task.summary()).revision);
   for (const file of ["desktop-chat.json", "SKILL.md", "api.env", "custom.sf2"])
     await fs.writeFile(path.join(root, file), "PRIVATE_CANARY");
-  const thread = path.join(root, "threads", "thread-private");
+  const thread = path.join(root, "threads", "thread-00000000000000000000000000000001");
   await fs.mkdir(thread, { recursive: true });
   await fs.writeFile(path.join(root, "threads", "manifest.json"), "PRIVATE_CANARY");
   await fs.writeFile(path.join(thread, "desktop-chat.json"), "PRIVATE_CANARY");
+  await fs.writeFile(path.join(thread, "desktop-chat-pending.json"), "PRIVATE_CANARY");
   const before = await task.summary();
   const out = await deliver("package", undefined, "flac");
   assert.deepEqual(await task.summary(), before);

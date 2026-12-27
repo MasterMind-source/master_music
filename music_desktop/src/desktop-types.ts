@@ -8,7 +8,7 @@ import type { ProviderInput, ProviderState } from "./model-connection";
 import type { ChatFailure, EditorSelection, ChatProgress, LockScopeInput, MusicInvariantsView, SyncState as BaseSyncState, VelocityEditResult } from "./sync-types";
 import type { CreationMode, TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
-import type { ThreadState } from "./workspace-task";
+import type { ThreadDraftState, ThreadState } from "./workspace-task";
 export type CandidateOwner = { projectId: string; ownerThreadId: string };
 export type ChatToolEvent = import("./sync-types").ChatToolEvent & { threadId?: string };
 export type SyncState = BaseSyncState & {
@@ -826,12 +826,17 @@ export interface Desktop extends ListenDesktop {
   resetChat(id: ProjectAddress): Promise<void>;
   forkProject(sourceProjectId: string): Promise<{ id: string }>;
   forkThread(sourceProjectId: string): Promise<{ id: string }>;
-  listWorkspace(): Promise<ThreadWorkspace>;
+  listWorkspace(legacy?: { workspace?: string; tasks?: string }): Promise<ThreadWorkspace>;
+  saveGroup(group: Group): Promise<Group[]>;
+  initWorkspaceProject(id: string, groupId: string, title?: string): Promise<ThreadManifest>;
+  updateWorkspaceProject(id: string, patch: Partial<Omit<Project, "id">>): Promise<ThreadManifest>;
+  saveThreadDraft(id: string, threadId: string, state: ThreadDraftState): Promise<void>;
   listThreads(projectId: string): Promise<Thread[]>;
   verifyRecoveryDisk(projectId: string, source: RecoverySource): Promise<RecoveryVerification>;
   verifyAndContinueInNewThread(projectId: string, confirmation: RecoveryConfirmation): Promise<ThreadView>;
   createThread(projectId: string, title?: string): Promise<ThreadView>;
   switchThread(projectId: string, threadId: string): Promise<ThreadView>;
+  accessThread(projectId: string, threadId: string): Promise<ThreadManifest>;
   renameThread(projectId: string, threadId: string, title: string): Promise<ThreadManifest>;
   archiveThread(projectId: string, threadId: string): Promise<ThreadManifest>;
   restoreThread(projectId: string, threadId: string): Promise<ThreadManifest>;

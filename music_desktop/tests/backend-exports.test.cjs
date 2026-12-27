@@ -217,6 +217,8 @@ test("chat snapshots require a confirmed matching revision after a timeout and o
   `);
   const projectResult = { revision: 5, trackCount: 130, barCount: 4, bpm: 120, numerator: 4, denominator: 4 };
   for (const scenario of ["match", "unmatched", "unknown"]) {
+    // createDesktopChat is the standalone harness here, so its history is
+    // relative to this directory rather than a workspace manifest.
     const dir = path.join(root, scenario);
     await mkdir(dir);
     const requested = [];

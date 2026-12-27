@@ -648,7 +648,7 @@ test("chat exposes measured headroom and final WAV, MP3, FLAC and AAC are indepe
   assert.match(reply, /真峰值.*dBTP.*未自动衰减/);
   assert.equal(deltas.join(""), reply);
   assert.match(JSON.stringify(requests[1].messages), /suggested_master_trim_db/);
-  const outcome = JSON.parse(await fs.readFile(path.join(root, "desktop-chat.json"))).lastTurnOutcome;
+  const { lastTurnOutcome: outcome } = await task.readThreadHistory();
   assert.equal(outcome.true_peak_warning, "master_clipping");
   const before = await disk();
   const unchanged = await task.summary();

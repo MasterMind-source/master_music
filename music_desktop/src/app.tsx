@@ -1,9 +1,9 @@
 import { lockGuidance } from "./lock-guidance";
 import { describeError, isMixErrorCode, recordingErrorCode } from "./error-codes";
 import { projectBars } from "./transport";
-import { SongBar } from "./song-bar";
+import { SongBar, ThreadMenu } from "./song-bar";
 import { useMixOptimization } from "./mix-optimization";
-import { RunPanel } from "./run-panel";
+import { RecoveryCard, RunPanel } from "./run-panel";
 import { useListen } from "./listen-controls";
 import { ReferenceSetup } from "./reference-setup";
 import { Icon } from "./ui-icon";
@@ -25,14 +25,15 @@ import type { VocalEditorCallbacks } from "./vocal-editor-model";
 import { VersionHistory, conversationLabel, projectTitle, versionError, type VersionTarget } from "./version-history";
 import { removeAuditionNotes } from "./audition-notes";
 import { SoundBrowser } from "./sound-browser";
-import type { StyleGuidance, StyleRequest, StyleSkeletonDraft, LockConflict, Track, Summary, SyncState, ChatToolEvent, LegacySkill, SkillSummary, VocalRetuneCard, VocalRetuneTarget, VocalCandidatePreviewResult } from "./desktop-types";
+import type { CandidateOwner, Group, Project, RecoverySource, ThreadManifest, ThreadView, ThreadWorkspace, StyleGuidance, StyleRequest, StyleSkeletonDraft, LockConflict, Track, Summary, SyncState, ChatToolEvent, LegacySkill, SkillSummary, VocalRetuneCard, VocalRetuneTarget, VocalCandidatePreviewResult } from "./desktop-types";
 import type { ChatFailure, ChatSettlement, EditorSelection, TimelineLocation, TurnActivity, TurnSkillRef } from "./sync-types";
 import { resolveReplyStyle } from "./reply-styles";
 import { Markdown } from "./markdown";
 import { ActivityDetails, restoreActivity, type Activity } from "./turn-activity";
 import {
   currentGuidance, styleRequestFor, styleSkeletonForReply, styleSkeletonSections, styleSkeletonText, canRestoreBlueprint, migrateBlueprint, restoreBlueprint, settleBlueprint, vocalRetuneDraft,
-  type BlueprintSubmission, type QueuedMessage, type SavedTask, type Task,
+  byLastAccess, cacheWorkspace, defaultGroup, recoveredQueue,
+  type BlueprintSubmission, type QueuedMessage, type Task as ThreadTask,
 } from "./workspace-task";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
@@ -45,8 +46,6 @@ const logo = new URL(
   import.meta.url,
 ).href;
 
-type Project = { id: string; title: string; collapsed?: boolean; pinned?: boolean };
-const defaultProject = { id: "default", title: "我的音乐" };
 const replyStyleKey = "music-reply-style";
 const workspaceKey = "music-workspace";
 const compactWidth = 950;
@@ -57,78 +56,49 @@ const dockRatioKey = "music-studio-dock-ratio";
 const defaultDockRatio = 0.38;
 const minDockHeight = 160;
 const minArrangerHeight = 200;
-const emptyTask = (projectId = defaultProject.id): Task => ({
-  id: crypto.randomUUID(),
-  projectId,
-  title: "新创作",
-  messages: [],
-  draft: "",
-});
 
-type Workspace = { projects: Project[]; tasks: Task[]; active: string };
+type Task = ThreadTask & { lastAccessedAt: number; sealedRecovery?: boolean };
+type ProjectEntry = Project & { activeThreadId: string };
+type Workspace = { groups: Group[]; projects: ProjectEntry[]; tasks: Task[]; active: string };
 
-function inferredReplyTitle(replies?: Record<number, string>): string | undefined {
-  if (!replies) return undefined;
-  const entries = Object.entries(replies).sort((a, b) => Number(b[0]) - Number(a[0]));
-  for (const [, text] of entries) {
-    const match = /《([^《》\n]{1,40})》/.exec(text);
-    const found = projectTitle(match?.[1]);
-    if (found) return found;
-  }
-  return undefined;
+function threadLabel(task: Task) {
+  return conversationLabel(task.title, task.messages[0], task.customTitle) ?? "新对话";
 }
-
-function threadLabel(task: Task, summary?: Summary) {
-  const label = conversationLabel(task.title, task.messages[0], task.customTitle);
-  if (task.customTitle && label) return label;
-  const activityTitle = Object.values(task.activity ?? {}).reverse()
-    .find(activity => projectTitle(activity.projectResult?.title))?.projectResult?.title;
-  const resolved = projectTitle(
-    summary?.name,
-    task.projectName,
-    activityTitle,
-    label,
-    inferredReplyTitle(task.replies),
-  );
-  return resolved ?? (task.messages.length ? "未命名对话" : "新对话");
+function projectLabel(project: Project) {
+  return (project.customTitle ? project.title : project.projectName || project.title);
 }
-
-function loadWorkspace(): Workspace {
-  const fallback: Workspace = {
-    projects: [defaultProject],
-    tasks: [{...emptyTask(),placeholder:true}],
-    active: "",
+function mergeManifest(workspace: Workspace, manifest: ThreadManifest, active = workspace.active): Workspace {
+  const entry = { ...manifest.project, activeThreadId: manifest.activeThreadId,
+    groupId: workspace.groups.some(group => group.id === manifest.project.groupId) ? manifest.project.groupId : defaultGroup.id };
+  const prior = new Map(workspace.tasks.map(task => [task.id, task]));
+  const threads = new Map(manifest.threads.map(thread => {
+    const previous = prior.get(thread.threadId);
+    return [thread.threadId, {
+      ...migrateBlueprint({
+        ...thread.state, ...previous, id: thread.threadId, projectId: entry.id,
+        title: thread.title, customTitle: thread.title !== "新对话",
+        archived: thread.status === "archived",
+      }),
+      lastAccessedAt: thread.lastAccessedAt, sealedRecovery: !!thread.state.sealedRecovery,
+    }] as const;
+  }));
+  return {
+    ...workspace, active,
+    projects: workspace.projects.some(p => p.id === entry.id)
+      ? workspace.projects.map(p => p.id === entry.id ? entry : p) : [...workspace.projects, entry],
+    tasks: [
+      ...workspace.tasks.flatMap(t => t.projectId !== entry.id ? [t] : threads.has(t.id) ? [threads.get(t.id)!] : []),
+      ...Array.from(threads.values()).filter(thread => !prior.has(thread.id)),
+    ],
   };
-  try {
-    const saved = JSON.parse(localStorage.getItem(workspaceKey) ?? "null");
-    if (saved?.projects?.length && saved.tasks?.length)
-      return { ...saved, tasks: saved.tasks.map((t: SavedTask): Task => ({
-        ...migrateBlueprint(t),
-        queue: t.queue?.map(item => ({
-          ...item, confirmSend: true, steering: false,
-          selection: item.selection ? { ...item.selection, verify: true } : undefined,
-        })),
-      })) };
-    const legacy = JSON.parse(localStorage.getItem("music-tasks") ?? "null");
-    if (
-      Array.isArray(legacy) &&
-      legacy.length &&
-      legacy.every(
-        (t) =>
-          typeof t?.id === "string" &&
-          typeof t.title === "string" &&
-          typeof t.draft === "string" &&
-          Array.isArray(t.messages) &&
-          t.messages.every((m: unknown) => typeof m === "string"),
-      )
-    ) {
-      return {
-        ...fallback,
-        tasks: legacy.map((t) => migrateBlueprint({ ...t, projectId: defaultProject.id })),
-      };
-    }
-  } catch {}
-  return fallback;
+}
+function threadAddress(task: Task) {
+  return { projectId: task.projectId, threadId: task.id };
+}
+function threadDraft(task: Task) {
+  const { id, projectId, projectName, title, customTitle, archived, pinned, lastAccessedAt, sealedRecovery,
+    lastAckedEditSeq, compaction, ...draft } = task as Task & Partial<import("./sync-types").ThreadHistoryMarkers>;
+  return { ...draft, queue: draft.queue ?? [] };
 }
 
 function reconcileTurn(task: Task, state: SyncState): Task {
@@ -454,9 +424,9 @@ function RestyleSkeletonEditor({ guide, disabled, onVerify, onConfirm }: {
   </fieldset>;
 }
 
-function App() {
-  const [workspace, setWorkspace] = useState(loadWorkspace);
-  const { tasks, projects, active } = workspace;
+function App({ initial }: { initial: Workspace }) {
+  const [workspace, setWorkspace] = useState(initial);
+  const { tasks, projects, groups, active } = workspace;
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
   const modelSettings = useRef<{ open: (tab?:SettingsTab) => void; setup: () => void }>(null);
@@ -486,129 +456,39 @@ function App() {
   const legacySkillsChecked = useRef(false);
 
   const [renaming, setRenaming] = useState("");
-  const [sidebarDrag, setSidebarDrag] = useState<
-    | { kind: "project"; id: string }
-    | { kind: "thread"; id: string }
-  >();
-  const [sidebarDrop, setSidebarDrop] = useState<
-    | { kind: "project"; id: string; position: "before" | "after" | "inside" }
-    | { kind: "thread"; id: string; position: "before" | "after" }
-  >();
-  function clearSidebarDrag() {
-    setSidebarDrag(undefined);
-    setSidebarDrop(undefined);
-  }
-  function moveProject(sourceId: string, targetId: string, position: "before" | "after") {
-    if (sourceId === targetId) return;
-    setWorkspace((w) => {
-      const source = w.projects.find((p) => p.id === sourceId);
-      const target = w.projects.find((p) => p.id === targetId);
-      if (!source || !target) return w;
-      const rest = w.projects.filter((p) => p.id !== sourceId);
-      const idx = rest.findIndex((p) => p.id === targetId);
-      if (idx < 0) return w;
-      const moved: Project = { ...source, pinned: !!target.pinned };
-      const insertAt = position === "before" ? idx : idx + 1;
-      rest.splice(insertAt, 0, moved);
-      return { ...w, projects: rest };
+  const [draggedProject, dragProject] = useState<string>();
+  const [dropGroup, highlightGroup] = useState<string>();
+  const [deletingProject, confirmProjectDeletion] = useState<Project>();
+  const [deleteConfirmation, setDeleteConfirmation] = useState("");
+  const deleteDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => { if (deletingProject) deleteDialog.current?.showModal(); }, [deletingProject]);
+  const lastSaved = useRef(new Map(initial.tasks.map(t => [t.id, JSON.stringify(threadDraft(t))])));
+  const saves = useRef(new Map<string, Promise<void>>());
+  function persistThread(thread: Task) {
+    const state = threadDraft(thread);
+    const serialized = JSON.stringify(state);
+    if (lastSaved.current.get(thread.id) === serialized) return saves.current.get(thread.id) ?? Promise.resolve();
+    lastSaved.current.set(thread.id, serialized);
+    const previous = saves.current.get(thread.id) ?? Promise.resolve();
+    const work = previous.catch(() => {}).then(() => window.desktop.saveThreadDraft(thread.projectId, thread.id, state));
+    saves.current.set(thread.id, work);
+    void work.catch(error => {
+      if (lastSaved.current.get(thread.id) === serialized) lastSaved.current.delete(thread.id);
+      if (workspaceRef.current.tasks.some(t => t.id === thread.id)) guide("对话未能保存。" + String(error));
+    }).finally(() => {
+      if (saves.current.get(thread.id) === work) saves.current.delete(thread.id);
     });
+    return work;
   }
-  function shiftProject(projectId: string, delta: -1 | 1) {
-    setWorkspace((w) => {
-      const current = w.projects.find((p) => p.id === projectId);
-      if (!current) return w;
-      const siblings = w.projects.filter((p) => !!p.pinned === !!current.pinned);
-      const idx = siblings.findIndex((p) => p.id === projectId);
-      const swap = siblings[idx + delta];
-      if (!swap) return w;
-      const ordered = [...w.projects];
-      const a = ordered.findIndex((p) => p.id === projectId);
-      const b = ordered.findIndex((p) => p.id === swap.id);
-      if (a < 0 || b < 0) return w;
-      [ordered[a], ordered[b]] = [ordered[b], ordered[a]];
-      return { ...w, projects: ordered };
-    });
-  }
-  function togglePinProject(projectId: string) {
-    setWorkspace((w) => ({
-      ...w,
-      projects: w.projects.map((p) => (p.id === projectId ? { ...p, pinned: !p.pinned } : p)),
-    }));
-  }
-  function deleteProject(projectId: string) {
-    if (projectId === defaultProject.id) return;
-    setWorkspace((w) => {
-      const fallbackId = w.projects.find((p) => p.id !== projectId)?.id ?? defaultProject.id;
-      return {
-        ...w,
-        projects: w.projects.filter((p) => p.id !== projectId),
-        tasks: w.tasks.map((t) => (t.projectId === projectId ? { ...t, projectId: fallbackId } : t)),
-      };
-    });
-  }
-  function moveThread(sourceId: string, targetId: string, position: "before" | "after") {
-    if (sourceId === targetId) return;
-    setWorkspace((w) => {
-      const source = w.tasks.find((t) => t.id === sourceId);
-      const target = w.tasks.find((t) => t.id === targetId);
-      if (!source || !target || source.archived || target.archived) return w;
-      const rest = w.tasks.filter((t) => t.id !== sourceId);
-      const idx = rest.findIndex((t) => t.id === targetId);
-      if (idx < 0) return w;
-      const moved: Task = {
-        ...source,
-        placeholder: false,
-        pinned: !!target.pinned,
-        projectId: target.pinned ? source.projectId : target.projectId,
-      };
-      const insertAt = position === "before" ? idx : idx + 1;
-      rest.splice(insertAt, 0, moved);
-      return {
-        ...w,
-        tasks: rest,
-        projects: target.pinned
-          ? w.projects
-          : w.projects.map((p) => (p.id === target.projectId ? { ...p, collapsed: false } : p)),
-      };
-    });
-  }
-  function moveThreadToProject(sourceId: string, projectId: string) {
-    setWorkspace((w) => {
-      const source = w.tasks.find((t) => t.id === sourceId);
-      if (!source || source.archived) return w;
-      const moved: Task = { ...source, placeholder: false, pinned: false, projectId };
-      const rest = w.tasks.filter((t) => t.id !== sourceId);
-      const firstInTarget = rest.findIndex((t) => t.projectId === projectId && !t.archived && !t.pinned);
-      if (firstInTarget >= 0) rest.splice(firstInTarget, 0, moved);
-      else rest.push(moved);
-      return {
-        ...w,
-        tasks: rest,
-        projects: w.projects.map((p) => (p.id === projectId ? { ...p, collapsed: false } : p)),
-      };
-    });
-  }
-  function shiftThread(threadId: string, delta: -1 | 1) {
-    setWorkspace((w) => {
-      const current = w.tasks.find((t) => t.id === threadId);
-      if (!current || current.archived) return w;
-      const siblings = w.tasks.filter((t) =>
-        !t.archived &&
-        !!t.pinned === !!current.pinned &&
-        (current.pinned || t.projectId === current.projectId) &&
-        (!t.placeholder || t.id === w.active || !canRestoreBlueprint(t)),
-      );
-      const idx = siblings.findIndex((t) => t.id === threadId);
-      const swap = siblings[idx + delta];
-      if (!swap) return w;
-      const ordered = [...w.tasks];
-      const a = ordered.findIndex((t) => t.id === threadId);
-      const b = ordered.findIndex((t) => t.id === swap.id);
-      if (a < 0 || b < 0) return w;
-      [ordered[a], ordered[b]] = [ordered[b], ordered[a]];
-      return { ...w, tasks: ordered };
-    });
-  }
+  useEffect(() => {
+    for (const thread of tasks) void persistThread(thread);
+  }, [tasks]);
+  useEffect(() => {
+    const activeProjectId = tasks.find(t => t.id === active)?.projectId;
+    cacheWorkspace({ groups, activeProjectId, projects: projects.map(({ activeThreadId, ...project }) => ({
+      project, activeThreadId,
+    })) }, localStorage);
+  }, [groups, projects, active, tasks]);
   const [copyFeedback, setCopyFeedback] = useState("");
   const copyTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(copyTimer.current), []);
@@ -638,9 +518,6 @@ function App() {
   }
   function setTasks(update: (tasks: Task[]) => Task[]) {
     setWorkspace((w) => ({ ...w, tasks: update(w.tasks) }));
-  }
-  function setActive(id: string) {
-    setWorkspace((w) => ({ ...w, active: id }));
   }
   const [windowWidth, setWindowWidth] = useState(innerWidth);
   const compact = windowWidth <= compactWidth;
@@ -704,7 +581,7 @@ function App() {
     [studioHeight, setStudioHeight] = useState(720),
     [soundBrowserCollapsed, setSoundBrowserCollapsed] = useState(false),
     [guidance, guide] = useState(""),
-    [sync, setSync] = useState<SyncState>();
+    [rawSync, setSync] = useState<SyncState>();
   const workspaceView = !arranging ? "chat" : compact ? compactPane : studioFocused ? "studio" : "split";
   const studioPane = useRef<HTMLElement>(null);
   const dockGrab = useRef(0);
@@ -842,11 +719,6 @@ function App() {
     else if (compact) showChat();
     else closeStudio();
   }
-  useEffect(() => {
-    try {
-      localStorage.setItem(workspaceKey, JSON.stringify(workspace));
-    } catch { guide("本机未能保存工作区，退出前请保留尚未发送的消息。"); }
-  }, [workspace]);
   const [replyStyle, setReplyStyle] = useState(() => {
     try {
       return resolveReplyStyle(localStorage.getItem(replyStyleKey));
@@ -890,7 +762,7 @@ function App() {
   );
   const detachedTurns = useRef(new Map<string, string>());
   function holdQueue(id: string) {
-    updateQueue(id, items => items.map(item => ({ ...item, confirmSend: true })));
+    updateQueue(id, recoveredQueue);
   }
   const [editorScope, setEditorScope] = useState<{ id: string; selection: EditorSelection; name: string }>();
   const updateEditorScope = useCallback((id: string, selection?: EditorSelection, name = "") => {
@@ -905,6 +777,19 @@ function App() {
     tasks.find((t) => t.id === active) ??
     tasks.find((t) => !t.archived) ??
     tasks[0];
+  const project = projects.find(p => p.id === task.projectId)!;
+  const [candidateOwners, setCandidateOwners] = useState<Record<string, CandidateOwner | undefined>>({});
+  const [syncOwner, setSyncOwner] = useState("");
+  const initialAccess = useRef(initial.active);
+  const sync = syncOwner === task.id ? rawSync : undefined;
+  const candidateIsForeign = !!candidateOwners[task.projectId] && candidateOwners[task.projectId]?.ownerThreadId !== task.id;
+  const anotherThreadRunning = tasks.some(t => t.id !== task.id && t.projectId === task.projectId &&
+    (turns.current.has(t.id) || detachedTurns.current.has(t.id)));
+  const readOnlyReason = candidateIsForeign ? "只读 · 此作品的候选由另一条对话持有。" :
+    anotherThreadRunning ? "只读 · 此作品的另一条对话正在运行。" :
+    project.archived ? "只读 · 此作品已归档。" : task.sealedRecovery ? "只读 · 已在新对话续作。" : undefined;
+  const viewArchived = !!(task.archived || project.archived);
+  const writeBlocked = !!(readOnlyReason || viewArchived || locked || syncOwner !== task.id);
   const activeId = useRef(task.id);
   activeId.current = task.id;
   const vocalEditorTarget = workspaceView !== "chat" && vocalEditor?.taskId === task.id ? vocalEditor.target : null;
@@ -934,7 +819,7 @@ function App() {
   } : activity;
   useEffect(() => {
     let live = true;
-    const taskId = task.id;
+    const taskId = task.projectId;
     void (async () => {
       try {
         if (!legacySkillsChecked.current) {
@@ -985,7 +870,7 @@ function App() {
     return -1;
   }
   function navigate(direction:number){
-    const h=navigation.current, i=destination(direction);if(i<0)return;h.index=i;setActive(h.ids[i])
+    const h=navigation.current, i=destination(direction);if(i<0)return;void selectConversation(h.ids[i], () => { h.index = i; })
   }
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
@@ -1010,9 +895,16 @@ function App() {
   }, [task.id]);
   const [conflicts, setConflicts] = useState<Record<string, LockConflict | null>>({});
   useEffect(() => {
-    const notify = (id: string, details?: LockConflict) => setConflicts(previous => ({ ...previous, [id]: details ?? null }));
+    const eventThread = (projectId: string, turnId?: string) => workspaceRef.current.tasks.find(t =>
+      t.projectId === projectId && (turnId ? turns.current.get(t.id)?.turnId === turnId : t.id === activeId.current))?.id;
+    const notify = (projectId: string, details?: LockConflict) => {
+      const id = eventThread(projectId);
+      if (id) setConflicts(previous => ({ ...previous, [id]: details ?? null }));
+    };
     const offLock = window.desktop.onLockConflict(notify);
-    const offDelta = window.desktop.onChatDelta((id, text, turnId) => {
+    const offDelta = window.desktop.onChatDelta((projectId, text, turnId) => {
+      const id = eventThread(projectId, turnId);
+      if (!id) return;
       const turn = turns.current.get(id);
       if (turn?.turnId === turnId) {
         turn.text += text;
@@ -1020,17 +912,21 @@ function App() {
         setDeltaByTask((all) => ({ ...all, [id]: renderedText }));
       }
     });
-    const offThinking = window.desktop.onChatThinking((id, text, turnId) => {
+    const offThinking = window.desktop.onChatThinking((projectId, text, turnId) => {
+      const id = eventThread(projectId, turnId);
+      if (!id) return;
       const current = turns.current.get(id);
       if (current?.turnId !== turnId) return;
       current.thinking += text;
       setActivityByTask((all) => ({ ...all, [id]: { ...current } }));
     });
-    const offTool = window.desktop.onChatTool((id, event) => {
+    const offTool = window.desktop.onChatTool((projectId, event) => {
+      const id = eventThread(projectId, event.turnId);
+      if (!id) return;
       const current = turns.current.get(id);
       if (!current || event.turnId && event.turnId !== current.turnId) return;
       if (event.errorCode === "locked_scope" || event.errorCode === "locked_scope_violation")
-        notify(id, event.lockConflict);
+        setConflicts(previous => ({ ...previous, [id]: event.lockConflict ?? null }));
       const tools = current.tools.slice();
       const index = tools.findIndex((t) => t.callId === event.callId);
       if (index < 0) tools.push(event);
@@ -1038,7 +934,9 @@ function App() {
       current.tools = tools;
       setActivityByTask((all) => ({ ...all, [id]: { ...current } }));
     });
-    const offProgress = window.desktop.onChatProgress((id, turnId, event) => {
+    const offProgress = window.desktop.onChatProgress((projectId, turnId, event) => {
+      const id = eventThread(projectId, turnId);
+      if (!id) return;
       const current = turns.current.get(id);
       if (current?.turnId !== turnId) return;
       if (event.type === "delta-reset") {
@@ -1071,11 +969,14 @@ function App() {
     const name = projectTitle(state.name) ?? null;
     summaryOwner.current = id;
     setSummary(state);
-    setWorkspace(workspace => {
-      const thread = workspace.tasks.find(t => t.id === id);
-      if (!thread || thread.projectName === name) return workspace;
-      return { ...workspace, tasks: workspace.tasks.map(t => t === thread ? { ...t, projectName: name } : t) };
-    });
+    const target = workspaceRef.current.tasks.find(t => t.id === id);
+    const project = workspaceRef.current.projects.find(p => p.id === target?.projectId);
+    if (project && project.projectName !== name && !project.archived) {
+      void window.desktop.updateWorkspaceProject(project.id, { projectName: name })
+        .then(() => setWorkspace(w => ({
+          ...w, projects: w.projects.map(p => p.id === project.id ? { ...p, projectName: name } : p),
+        })), error => guide(String(error)));
+    }
   }
   const [targetRequest, chooseTarget] = useState<{ id: string; text: string }>();
   const [summary, setSummary] = useState<Summary>();
@@ -1092,14 +993,13 @@ function App() {
   useEffect(() => {
     let live = true,
       received = false;
-    setSync(undefined);
-    if (exampleToPlay.current !== task.id) exampleToPlay.current = null;
+    if (exampleToPlay.current !== task.projectId) exampleToPlay.current = null;
     requestPlay(undefined);
     guide("");
     setModel(false);
     setDock(undefined);
     const recover = (id: string, state: SyncState) => {
-      const card = state.vocalCandidate;
+      const card = state.candidateOwner && state.candidateOwner.ownerThreadId !== id ? undefined : state.vocalCandidate;
       setVocalCards(all => {
         const cards = all[id] ?? {};
         const expired = Object.values(cards).find(previous => previous.state === "pending" && previous.turnId !== card?.turnId);
@@ -1122,8 +1022,12 @@ function App() {
       }
       setTasks(all => all.map(thread => thread.id === id ? reconcileTurn(thread, state) : thread));
     };
-    const off = window.desktop.onSyncState((id, s) => {
-      if (id === task.id) {
+    const off = window.desktop.onSyncState((projectId, s) => {
+      setCandidateOwners(all => ({ ...all, [projectId]: s.candidateOwner }));
+      const id = s.threadId ?? workspaceRef.current.projects.find(p => p.id === projectId)?.activeThreadId;
+      if (!id || !workspaceRef.current.tasks.some(t => t.id === id && t.projectId === projectId)) return;
+      if (id === task.id && !viewArchived) {
+        setSyncOwner(id);
         received = true;
         setSync(s);
       }
@@ -1137,11 +1041,22 @@ function App() {
       recover(id, s);
     });
     window.desktop
-      .syncState(task.id)
+      .syncState(task.projectId)
       .then((s) => {
+        if (live && initialAccess.current === task.id) {
+          initialAccess.current = "";
+          // A reopened session may have finished publishing a continuation.
+          const id = s.threadId ?? task.id;
+          void window.desktop.accessThread(task.projectId, id).then(manifest => {
+            if (live && activeId.current === task.id) setWorkspace(w => mergeManifest(w, manifest, id));
+          }).catch(error => { if (live) guide(String(error)); });
+          if (id !== task.id) return;
+        }
         if (live && !received) {
-          setSync(s);
-          recover(task.id, s);
+          setCandidateOwners(all => ({ ...all, [task.projectId]: s.candidateOwner }));
+          setSyncOwner(task.id);
+          setSync(viewArchived ? undefined : s);
+          if (!viewArchived) recover(task.id, s);
         }
       })
       .catch((e) => {
@@ -1151,12 +1066,11 @@ function App() {
       live = false;
       off();
     };
-  }, [task.id]);
+  }, [task.id, viewArchived]);
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>;
     const unsubscribe = window.desktop.onTracksChanged((id) => {
-      if (id !== task.id) return;
-      if (workspaceRef.current.tasks.find(t=>t.id===id)?.placeholder) setTasks(all=>all.map(t=>t.id===id?{...t,placeholder:false}:t));
+      if (id !== task.projectId) return;
       clearTimeout(timer);
       timer = setTimeout(() => bump((n) => n + 1), 60);
     });
@@ -1168,10 +1082,10 @@ function App() {
   useEffect(() => {
     let live = true;
     window.desktop
-      .summary(task.id)
+      .summary(task.projectId)
       .then((s) => {
         if (live) {
-          if (exampleToPlay.current === task.id) {
+          if (exampleToPlay.current === task.projectId) {
             exampleToPlay.current = null;
             requestPlay({ id: task.id, revision: s.revision, bars: projectBars(s) });
           }
@@ -1193,7 +1107,7 @@ function App() {
   function openVocalEditor(target: VocalEditTarget) {
     commandPlayer.current?.pause();
     if (commandAudio) setAudioByTask(all => ({ ...all, [task.id]: null }));
-    if (exampleToPlay.current === task.id) exampleToPlay.current = null;
+    if (exampleToPlay.current === task.projectId) exampleToPlay.current = null;
     requestPlay(undefined);
     setDock(undefined);
     setVocalEditor({ taskId: task.id, target });
@@ -1236,8 +1150,9 @@ function App() {
     onDryPreview: (input, context) => window.desktop.vocalDryPreview!(context.taskId, { ...input, ...candidateBinding }),
     onCancelAnalysis: context => window.desktop.cancelVocalAnalysis?.(context.taskId),
     async onCommitPatch(input, context) {
+      if (writeBlocked) throw Error("当前对话为只读。");
       if (candidateBinding) throw Error("请在对话中先采纳或放弃修音候选。");
-      const result = await window.desktop.edit(context.taskId, context.trackId, "vocal_patch", input, context.revision);
+      const result = await window.desktop.edit(threadAddress(task), context.trackId, "vocal_patch", input, context.revision);
       if (highlightedTarget && result.revision > context.revision) clearVocalHighlight();
       return result;
     },
@@ -1246,19 +1161,20 @@ function App() {
   function openVersionHistory(target?: VersionTarget) {
     commandPlayer.current?.pause();
     setAudioByTask(all => ({ ...all, [task.id]: null }));
-    if (exampleToPlay.current === task.id) exampleToPlay.current = null;
+    if (exampleToPlay.current === task.projectId) exampleToPlay.current = null;
     requestPlay(undefined);
     setVersionPanel({ id: task.id, target });
   }
   useEffect(
     () =>
       window.desktop.onAudio((id, url) => {
-        if (id !== versionPanel?.id) setAudioByTask((all) => ({ ...all, [id]: url }));
+        const thread = workspaceRef.current.tasks.find(t => t.projectId === id &&
+          (turns.current.has(t.id) || t.id === activeId.current));
+        if (thread && thread.id !== versionPanel?.id) setAudioByTask((all) => ({ ...all, [thread.id]: url }));
       }),
     [versionPanel?.id],
   );
   useEffect(() => {
-    setSummary(undefined);
     setVersionPanel(undefined);
   }, [task.id]);
   const transcript = useRef<HTMLElement>(null);
@@ -1301,7 +1217,7 @@ function App() {
       all.map((t) => (t.id === task.id ? { ...t, ...update } : t)),
     );
   }
-  const activeEditorScope = arranging && editorScope?.id === task.id ? editorScope : undefined;
+  const activeEditorScope = arranging && editorScope?.id === task.projectId ? editorScope : undefined;
   const editorRange = activeEditorScope?.selection.bar_range;
   const needsEditorTrack = task.chatMode !== "ask" && !activeEditorScope && isSelectedGainTarget(gainTarget(draft)?.[1]);
   const creationMode = task.creationMode ?? "direct";
@@ -1310,15 +1226,15 @@ function App() {
   const [styleState, setStyleState] = useState<StyleGuidance & { brief?: string }>();
   const [styleBusy, setStyleBusy] = useState(false);
   const styleVisit = useRef(0);
-  const styleDisabled = !!(task.archived || task.chatMode === "ask" || sync?.diskReopenRequired);
-  const styleGuide = currentGuidance(styleState, task.id, currentRevision, styleDisabled);
-  function cancelStyle(id = task.id) {
+  const styleDisabled = !!(writeBlocked || task.chatMode === "ask" || sync?.diskReopenRequired);
+  const styleGuide = currentGuidance(styleState, task.projectId, currentRevision, styleDisabled);
+  function cancelStyle(id = task.projectId) {
     ++styleVisit.current;
     setStyleState(undefined);
     setStyleBusy(false);
     void window.desktop.command(id, { action: "cancel" }).catch(() => {});
   }
-  useLayoutEffect(() => () => cancelStyle(task.id), [task.id, styleDisabled]);
+  useLayoutEffect(() => () => cancelStyle(task.projectId), [task.id]);
   useLayoutEffect(() => {
     if (styleState && currentRevision !== undefined && !styleGuide) cancelStyle();
   }, [styleState, currentRevision, styleDisabled]);
@@ -1355,13 +1271,12 @@ function App() {
     send(text, false, selection, false, creationMode, { blueprint });
   }
   function send(prompt: string, priority = false, selection: EditorSelection | null = activeEditorScope?.selection ?? null,
-    originalReadOnly = false, mode: CreationMode = creationMode, composerSubmission?: { blueprint?: BlueprintSubmission },
-    recoverySource?: import("./desktop-types").RecoveryOrigin) {
+    originalReadOnly = false, mode: CreationMode = creationMode, composerSubmission?: { blueprint?: BlueprintSubmission }) {
     const readOnly = originalReadOnly || task.chatMode === "ask";
     const blueprint = composerSubmission?.blueprint;
     const text = prompt.trim();
     const message = blueprint ? compileBlueprintPrompt(blueprint.fields, text) : text;
-    if (!message || locked || task.archived) return;
+    if (!message || writeBlocked || creating.current) return;
     if (!readOnly && Object.values(vocalCards[task.id] ?? {}).some(card => card.state === "pending")) {
       guide("请先采纳或放弃当前修音候选。");
       return;
@@ -1399,7 +1314,7 @@ function App() {
     setMentionPopup(false);
     setHistoryPreview(undefined);
     const item: QueuedMessage = { key: crypto.randomUUID(), text: message, blueprint, style: replyStyle,
-      preferences: { creationMode: mode, ptc, model: effectiveModel.current, ...(recoverySource && { recoverySource }),
+      preferences: { creationMode: mode, ptc, model: effectiveModel.current,
         vocalTask: composerSubmission && !readOnly ? task.vocalTask : undefined },
       readOnly, selection: selection ?? undefined };
 
@@ -1417,17 +1332,12 @@ function App() {
     }
   }
   useEffect(() => {
-    for (const thread of tasks) {
-      const next = thread.queue?.find(item => !item.confirmSend && !item.steering);
-      if (
-        !next || next.key === thread.queueEdit?.key || thread.archived ||
-        Object.values(vocalCards[thread.id] ?? {}).some(card => card.state === "pending") ||
-        turns.current.has(thread.id) || detachedTurns.current.has(thread.id)
-      )
-        continue;
-      void runTurn(thread, next, false);
-    }
-  }, [tasks, pendingByTask, vocalCards]);
+    if (writeBlocked || sync?.diskReopenRequired || sync?.pendingSaveTurnId || sync?.pendingMix ||
+        turns.current.has(task.id) || detachedTurns.current.has(task.id) ||
+        Object.values(vocalCards[task.id] ?? {}).some(card => card.state === "pending")) return;
+    const next = task.queue?.find(item => !item.confirmSend && !item.steering);
+    if (next && next.key !== task.queueEdit?.key) void runTurn(task, next, false);
+  }, [task, writeBlocked, sync, pendingByTask, vocalCards]);
 
   function controllableTurnId(id: string) {
     const turn = turns.current.get(id);
@@ -1437,7 +1347,9 @@ function App() {
     const turnId = controllableTurnId(id);
     if (!turnId) return;
     holdQueue(id);
-    void window.desktop.cancelChat(id, turnId).catch((error) => guide(String(error)));
+    const thread = workspaceRef.current.tasks.find(t => t.id === id);
+    if (!thread) return;
+    void window.desktop.cancelChat(threadAddress(thread), turnId).catch((error) => guide(String(error)));
   }
   function steerable(item: QueuedMessage) {
     const running = turns.current.get(task.id);
@@ -1450,6 +1362,7 @@ function App() {
     if (mode === (item.preferences?.creationMode ?? "direct")) return turnId;
   }
   function activateQueued(item: QueuedMessage) {
+    if (writeBlocked) return;
     const id = task.id;
     const turnId = steerable(item);
     if (!turnId) {
@@ -1458,7 +1371,7 @@ function App() {
     }
     updateQueue(id, items => items.map(q => q.key === item.key ? { ...q, confirmSend: true, steering: true } : q));
     const selection = item.selection ? "\n发送本次纠正时的选区：" + JSON.stringify(item.selection) : "";
-    void window.desktop.steerChat(id, turnId, item.text + selection, item.preferences?.creationMode)
+    void window.desktop.steerChat(threadAddress(task), turnId, item.text + selection, item.preferences?.creationMode)
       .then(() => removeQueued(id, item.key))
       .catch(error => {
         updateQueue(id, items => items.map(q => q.key === item.key ? { ...q, steering: false, confirmSend: true } : q));
@@ -1471,7 +1384,7 @@ function App() {
   }
   async function retrySave(index: number) {
     try {
-      const outcome = await window.desktop.retryChatSave(task.id, task.turnIds![index]);
+      const outcome = await window.desktop.retryChatSave(threadAddress(task), task.turnIds![index]);
       setTasks(all => all.map(t => {
         if (t.id !== task.id) return t;
         const failures = { ...t.failures };
@@ -1484,13 +1397,11 @@ function App() {
       }));
     } catch (error) { guide(String(error)); }
   }
-  function continueTurn(index: number) {
+  function recoverySource(index: number): RecoverySource | undefined {
     const request = task.messages[index];
     const turnId = task.turnIds?.[index];
-    const threadId = sync?.threadId;
-    if (!request || !threadId || !turnId) return guide("无法核对原对话，请重新打开后继续。");
-    send(request, true, originalSelection(index), task.readOnlyTurns?.[index], task.creationModes?.[index] ?? "direct",
-      undefined, { threadId, turnId });
+    if (!request || !turnId || index !== (task.messages.length - 1) && turnId !== sync?.lastCommittedTurnId) return;
+    return { threadId: task.id, turnId, request, selection: task.selections?.[index] };
   }
   function removeQueued(id: string, key: string, recover = false) {
     setTasks(all => all.map(t => {
@@ -1539,7 +1450,9 @@ function App() {
     referenceAction?: string,
     submittedDraft?: StyleSkeletonDraft,
   ) {
-    const { id } = thread;
+    const { id, projectId } = thread;
+    if (id !== activeId.current || writeBlocked || creating.current || turns.current.has(id) || detachedTurns.current.has(id)) return;
+    const address = threadAddress(thread);
     const visit = styleVisit.current;
     if (request) {
       setStyleBusy(true);
@@ -1586,35 +1499,31 @@ function App() {
         ...(clearDraft ? { blueprint: {}, blueprintEnabled: false } : {}),
       } : {}),
     } : t);
-    if (running.cancellable) {
-      // Save the renderer's turn ID before the backend can commit it.
-      const state = { ...workspaceRef.current, tasks: append(workspaceRef.current.tasks) };
-      workspaceRef.current = state;
-      try { localStorage.setItem(workspaceKey, JSON.stringify(state)); } catch {}
-    }
     setTasks(append);
     try {
+      // Commit the turn ID before the backend can publish its outcome.
+      await persistThread(append([thread])[0]);
       if (request || message.startsWith("/")) {
-        const result = !request && message === "/compact" ? await window.desktop.compactChat(id,item.preferences?.model)
-          : await window.desktop.command(id, request ?? message, running.readOnly);
+        const result = !request && message === "/compact" ? await window.desktop.compactChat(address,item.preferences?.model)
+          : await window.desktop.command(address, request ?? message, running.readOnly);
         if (typeof result === "string") save(result);
         else {
           save(result.message);
-          if (activeId.current === id && visit === styleVisit.current && result.taskId === id) {
+          if (activeId.current === id && visit === styleVisit.current && result.taskId === projectId) {
             const brief = explicitStyleIntent(message) === "imitate" ? message
               : styleGuide?.kind === "imitate" && result.kind === "imitate" ? styleState?.brief : undefined;
             const skeletonDraft = styleSkeletonForReply(result, submittedDraft);
             setStyleState(result.phase === "done" ? undefined : { ...result, brief, skeletonDraft });
-            if (result.skillId) void window.desktop.skills.list(id).then(list => {
+            if (result.skillId) void window.desktop.skills.list(projectId).then(list => {
               if (activeId.current === id && visit === styleVisit.current) setSkills(list);
             }).catch(() => {});
           }
         }
       } else {
-        const reply = await window.desktop.chat(id, message, style, running.turnId, item.selection, running.readOnly,
+        const reply = await window.desktop.chat(address, message, style, running.turnId, item.selection, running.readOnly,
           { ...item.preferences, referenceAction });
         if (typeof reply !== "string") {
-          const settledAfter = await window.desktop.syncState(id).catch(() => undefined);
+          const settledAfter = await window.desktop.syncState(address).catch(() => undefined);
           const settledActivity =
             settledAfter?.lastCommittedTurnId === running.turnId
               ? settledAfter.lastTurnOutcome?.activity
@@ -1630,7 +1539,7 @@ function App() {
           return;
         }
 
-        const after = await window.desktop.syncState(id).catch(() => undefined);
+        const after = await window.desktop.syncState(address).catch(() => undefined);
         const settledOutcome =
           after?.lastCommittedTurnId === running.turnId
             ? after.lastTurnOutcome
@@ -1650,7 +1559,7 @@ function App() {
               ? `${projectTitle(pr.title) ?? "编曲结果"}已就绪`
               : `${threadLabel(workspaceRef.current.tasks.find(t => t.id === id) ?? thread)} 已完成回复`;
             void window.desktop.notifyTaskDone?.({
-              taskId: id,
+              taskId: projectId,
               title: "Master Music 创作完成",
               body: summaryBody,
             }).catch(() => {});
@@ -1666,7 +1575,7 @@ function App() {
       } else save(String(e));
     } finally {
       if (request && visit === styleVisit.current) setStyleBusy(false);
-      if (referenceAction && visit === styleVisit.current) cancelStyle(id);
+      if (referenceAction && visit === styleVisit.current) cancelStyle(projectId);
       turns.current.delete(id);
       setPendingByTask(({ [id]: _, ...all }) => all);
       setActivityByTask(({ [id]: _, ...all }) => all);
@@ -1798,7 +1707,7 @@ function App() {
           return;
         }
         if(event.ctrlKey && event.shiftKey && event.key.toLowerCase()==="m"){event.preventDefault();document.querySelector<HTMLElement>(".model-trigger")?.click();return}
-        if((event.key.toLowerCase()==="n" && !event.shiftKey) || event.shiftKey && event.key.toLowerCase()==="o"){event.preventDefault();void newChat(task.projectId);return}
+        if((event.key.toLowerCase()==="n" && !event.shiftKey) || event.shiftKey && event.key.toLowerCase()==="o"){event.preventDefault();void newChat(project.groupId);return}
         if(event.key===","){event.preventDefault();modelSettings.current?.open("general");return}
       }
       if ((event.ctrlKey || event.metaKey) && event.key === "/") {
@@ -1844,10 +1753,10 @@ function App() {
     };
     window.addEventListener("keydown", keyboard);
     return () => window.removeEventListener("keydown", keyboard);
-  }, [task.id, arranging, workspaceView, compact, nav]);
+  }, [task.id, project.groupId, arranging, workspaceView, compact, nav]);
   function resetContext() {
     void window.desktop
-      .resetChat(task.id)
+      .resetChat(threadAddress(task))
       .then(() => {
         patch({
           resets: [...new Set([...(task.resets ?? []), task.messages.length])],
@@ -1866,24 +1775,7 @@ function App() {
     setDock({ kind: "sounds" });
     openStudio();
   }
-  function addThread(projectId: string, created = emptyTask(projectId)) {
-    setWorkspace((w) => ({
-      projects: w.projects.map((p) =>
-        p.id === projectId ? { ...p, collapsed: false } : p,
-      ),
-      tasks: [...w.tasks, created],
-      active: created.id,
-    }));
-  }
-  function focusComposer() {requestAnimationFrame(()=>composer.current?.focus())}
-  function selectConversation(id: string) {
-    setActive(id);
-    if (compact) {
-      setNav(false, false);
-      showChat();
-      if (tasks.find(t => t.id === id)?.archived) navToggle.current?.focus();
-    }
-  }
+  function focusComposer() { requestAnimationFrame(() => composer.current?.focus()); }
   function focusSidebarEntry(selector: string) {
     requestAnimationFrame(() => {
       const target = sidebar.current?.querySelector<HTMLElement>(selector);
@@ -1891,60 +1783,205 @@ function App() {
       else navToggle.current?.focus();
     });
   }
-  async function newChat(projectId:string) {
+  async function manage(action: () => Promise<void>) {
     if (creating.current) return;
-    creating.current=true;
-    try {
-      const existing = workspaceRef.current.tasks.find(t =>
-        t.projectId === projectId && t.placeholder && !t.messages.length && !t.archived &&
-        canRestoreBlueprint(t) && !t.blueprintRecovery?.length);
-      if(existing) {
-        setWorkspace(w=>({...w,active:existing.id,projects:w.projects.map(p=>p.id===projectId?{...p,collapsed:false}:p)}));
+    creating.current = true;
+    setManaging(true);
+    try { await action(); }
+    catch (error) { guide(String(error)); }
+    finally { creating.current = false; setManaging(false); }
+  }
+  function applyThreadView(view: ThreadView) {
+    const id = view.activeThreadId;
+    summaryOwner.current = id;
+    setSummary(view.projectSnapshot);
+    setSyncOwner(id);
+    setSync(view.syncState);
+    setCandidateOwners(all => ({ ...all, [view.project.id]: view.syncState.candidateOwner }));
+    setWorkspace(w => mergeManifest(w, view, id));
+  }
+  function revealChat() {
+    if (compact) { setNav(false, false); showChat(); }
+    focusComposer();
+  }
+  async function selectConversation(id: string, onSelected?: () => void) {
+    const thread = workspaceRef.current.tasks.find(t => t.id === id);
+    if (!thread) return;
+    await manage(async () => {
+      await persistThread(task);
+      setHistoryPreview(undefined);
+      chooseTarget(undefined);
+      if (thread.archived) {
+        const manifest = await window.desktop.accessThread(thread.projectId, id);
+        setWorkspace(w => mergeManifest(w, manifest, id));
       } else {
-        const draft=emptyTask(projectId);draft.placeholder=true;
-        if(projectId.startsWith("folder-")) draft.id=await window.desktop.newFolderChat(task.id,projectId);
-        addThread(projectId,draft);
+        applyThreadView(await window.desktop.switchThread(thread.projectId, id));
       }
-      if (compact) { setNav(false, false); showChat(); }
-      setSearchOpen(false);focusComposer();
-    }catch(e){guide(String(e))}finally{creating.current=false}
+      onSelected?.();
+      revealChat();
+    });
+  }
+  function selectProject(entry: ProjectEntry) {
+    void selectConversation(entry.activeThreadId);
+  }
+  async function openManifest(manifest: ThreadManifest) {
+    applyThreadView(await window.desktop.switchThread(manifest.project.id, manifest.activeThreadId));
+  }
+  async function createInGroup(groupId: string, title?: string) {
+    const id = groupId.startsWith("folder-") ? await window.desktop.newFolderChat(task.projectId, groupId) : crypto.randomUUID();
+    return window.desktop.initWorkspaceProject(id, groupId, title);
+  }
+  async function newChat(groupId: string) {
+    await manage(async () => {
+      await persistThread(task);
+      const thread = tasks.find(t => t.projectId === task.projectId);
+      // Reuse the initial blank workbench when it has no content or arrangement.
+      if (thread === task && project.groupId === groupId && !project.archived && !project.customTitle &&
+          !task.messages.length && !task.draft && !task.queue?.length && !task.blueprintRecovery?.length &&
+          !task.blueprintEnabled && activeSummary && !activeSummary.tracks.length) {
+        revealChat();
+        return;
+      }
+      await openManifest(await createInGroup(groupId));
+      revealChat();
+    });
   }
   async function openProject(example = false) {
-    if (managing) return;
-    setManaging(true);
-    try {
-      const imported = example ? await window.desktop.openExample(task.id) : await window.desktop.importProject(task.id);
-      if (example && imported) {
+    await manage(async () => {
+      await persistThread(task);
+      const imported = example ? await window.desktop.openExample(task.projectId) : await window.desktop.importProject(task.projectId);
+      if (!imported) return;
+      await openManifest(await window.desktop.initWorkspaceProject(imported.id, project.groupId, imported.title));
+      if (example) {
         exampleToPlay.current = imported.id;
         openStudio();
       }
-      if (imported) {
-        addThread(task.projectId, { ...emptyTask(task.projectId), ...imported });
-        if (compact) setNav(false);
+      if (compact) setNav(false);
+    });
+  }
+  async function createGroup(fromFolder = false) {
+    await manage(async () => {
+      const group = fromFolder ? await window.desktop.pickProjectFolder(task.projectId)
+        : { id: crypto.randomUUID(), title: projectName.trim() };
+      if (!group?.title) return;
+      const saved = await window.desktop.saveGroup(group);
+      setWorkspace(w => ({ ...w, groups: saved }));
+      if (fromFolder) {
+        const existing = projects.find(p => p.groupId === group.id && !p.archived);
+        if (existing) applyThreadView(await window.desktop.switchThread(existing.id, existing.activeThreadId));
+        else await openManifest(await createInGroup(group.id));
       }
-    } catch (e) {
-      window.alert(String(e));
+      projectDialog.current?.close();
+      revealChat();
+    });
+  }
+  function saveGroup(group: Group) {
+    void manage(async () => {
+      const saved = await window.desktop.saveGroup(group);
+      setWorkspace(w => ({ ...w, groups: saved }));
+    });
+  }
+  function deleteGroup(group: Group) {
+    if (!window.confirm(`删除分组「${group.title}」？组内作品将移回默认分组。`)) return;
+    void manage(async () => {
+      const saved = await window.desktop.deleteGroup(group.id);
+      setWorkspace(w => ({
+        ...w, groups: saved,
+        projects: w.projects.map(p => p.groupId === group.id ? { ...p, groupId: defaultGroup.id } : p),
+      }));
+    });
+  }
+  function updateProject(entry: ProjectEntry, patch: Partial<Omit<Project, "id">>) {
+    void manage(async () => {
+      const manifest = await window.desktop.updateWorkspaceProject(entry.id, patch);
+      setWorkspace(w => mergeManifest(w, manifest));
+    });
+  }
+  function projectBusy(id: string) {
+    return !!candidateOwners[id] || tasks.some(t => t.projectId === id &&
+      (turns.current.has(t.id) || detachedTurns.current.has(t.id)));
+  }
+  function askDeleteProject(entry: ProjectEntry) {
+    if (projectBusy(entry.id) || !window.confirm(`永久删除作品「${projectLabel(entry)}」及其全部对话和工程文件？`)) return;
+    setDeleteConfirmation("");
+    confirmProjectDeletion(entry);
+  }
+  async function deleteProject() {
+    const target = deletingProject;
+    if (!target || deleteConfirmation !== target.id || projectBusy(target.id)) return;
+    await manage(async () => {
+      for (const thread of tasks.filter(t => t.projectId === target.id)) await persistThread(thread);
+      const replace = target.id === task.projectId;
+      const next = projects.find(p => p.id !== target.id && !p.archived);
+      const fallback = replace && !next ? await createInGroup(defaultGroup.id) : undefined;
+      await window.desktop.deleteProject({ projectId: target.id, confirmDeleteProject: true });
+      removeAuditionNotes(target.id);
+      setWorkspace(w => {
+        const remaining = {
+          ...w,
+          projects: w.projects.filter(p => p.id !== target.id),
+          tasks: w.tasks.filter(t => t.projectId !== target.id),
+          active: replace ? (next?.activeThreadId ?? fallback!.activeThreadId) : w.active,
+        };
+        return fallback ? mergeManifest(remaining, fallback) : remaining;
+      });
+      deleteDialog.current?.close();
+      if (replace && next) applyThreadView(await window.desktop.switchThread(next.id, next.activeThreadId));
+      if (fallback) await openManifest(fallback);
+    });
+  }
+  function forkProject(entry: ProjectEntry) {
+    void manage(async () => {
+      for (const thread of tasks.filter(t => t.projectId === entry.id)) await persistThread(thread);
+      const { id } = await window.desktop.forkProject(entry.id);
+      const workspace = await window.desktop.listWorkspace();
+      const manifest = workspace.projects.find(m => m.project.id === id);
+      if (!manifest) throw Error("副本已保存，暂时无法打开。");
+      await openManifest(manifest);
+      revealChat();
+    });
+  }
+  function newThread() {
+    void manage(async () => {
+      await persistThread(task);
+      applyThreadView(await window.desktop.createThread(task.projectId));
+      revealChat();
+    });
+  }
+  function renameThread(title: string) {
+    void manage(async () => {
+      const manifest = await window.desktop.renameThread(task.projectId, task.id, title);
+      setWorkspace(w => mergeManifest(w, manifest));
+    });
+  }
+  function changeThread(thread: Task, action: "archive" | "restore" | "delete") {
+    if (action === "delete" && !window.confirm(`删除对话「${threadLabel(thread)}」？作品文件会保留。`)) return;
+    void manage(async () => {
+      await persistThread(thread);
+      const invoke = action === "delete" ? window.desktop.deleteThread :
+        action === "archive" ? window.desktop.archiveThread : window.desktop.restoreThread;
+      const manifest = await invoke(thread.projectId, thread.id);
+      setWorkspace(w => mergeManifest(w, manifest, thread.id === w.active && action !== "restore"
+        ? manifest.activeThreadId : w.active));
+      if (thread.id === task.id || action === "restore") {
+        applyThreadView(await window.desktop.switchThread(thread.projectId,
+          action === "restore" ? thread.id : manifest.activeThreadId));
+      }
+    });
+  }
+  async function continueRecovery(source: import("./desktop-types").RecoveryConfirmation) {
+    if (creating.current || writeBlocked || activeId.current !== task.id) throw Error("pending_project_work");
+    creating.current = true;
+    setManaging(true);
+    try {
+      await persistThread(task);
+      const view = await window.desktop.verifyAndContinueInNewThread(task.projectId, source);
+      applyThreadView(view);
+      revealChat();
     } finally {
+      creating.current = false;
       setManaging(false);
     }
-  }
-  async function createProject(fromFolder=false) {
-    if(creating.current)return;
-    creating.current=true;
-    try {
-      const project=fromFolder ? await window.desktop.pickProjectFolder(task.id) : {id:crypto.randomUUID(),title:projectName.trim()};
-      if(!project?.title)return;
-      const prior=workspaceRef.current.tasks.find(t=>t.projectId===project.id && !t.archived);
-      const created=emptyTask(project.id);created.placeholder=true;
-      if(!prior && fromFolder)created.id=await window.desktop.newFolderChat(task.id,project.id);
-      setWorkspace(w=>({
-        projects:w.projects.some(p=>p.id===project.id)?w.projects.map(p=>p.id===project.id?{...p,collapsed:false}:p):[...w.projects,project],
-        tasks:prior?w.tasks:[...w.tasks,created],active:prior?.id??created.id
-      }));
-      projectDialog.current?.close();setSearchOpen(false);
-      if (compact) { setNav(false, false); showChat(); }
-      focusComposer();
-    } catch(e){window.alert(String(e))}finally{creating.current=false}
   }
   function renameField(
     id: string,
@@ -1954,7 +1991,7 @@ function App() {
     const finish = () => {
       setRenaming("");
       const escaped = CSS.escape(id);
-      focusSidebarEntry(`[data-thread-id="${escaped}"] .task-link, [data-project-id="${escaped}"] .project-heading > button`);
+      focusSidebarEntry(`.thread-row[data-project-id="${escaped}"] .task-link, [data-group-id="${escaped}"] .project-heading > button`);
     };
     return (
       <form
@@ -1986,283 +2023,63 @@ function App() {
       </form>
     );
   }
-  function changeThread(
-    thread: Task,
-    action: "archive" | "restore" | "delete",
-  ) {
-    setWorkspace((w) => {
-      const tasks =
-        action === "delete"
-          ? w.tasks.filter((t) => t.id !== thread.id)
-          : w.tasks.map((t) =>
-              t.id === thread.id ? { ...t, placeholder:false, archived: action === "archive" } : t,
-            );
-      if (action === "restore")
-        return {
-          ...w,
-          tasks,
-          projects: w.projects.map((p) =>
-            p.id === thread.projectId ? { ...p, collapsed: false } : p,
-          ),
-        };
-      if (task.id !== thread.id) return { ...w, tasks };
-      const next =
-        tasks.find((t) => !t.archived && t.projectId === thread.projectId) ??
-        tasks.find((t) => !t.archived);
-      if (next)
-        return {
-          ...w,
-          tasks,
-          active: next.id,
-          projects: w.projects.map((p) =>
-            p.id === next.projectId ? { ...p, collapsed: false } : p,
-          ),
-        };
-      const created = emptyTask(thread.projectId.startsWith("folder-") ? defaultProject.id : thread.projectId);
-      return {
-        ...w,
-        tasks: [...tasks, created],
-        active: created.id,
-        projects: w.projects.map((p) =>
-          p.id === created.projectId ? { ...p, collapsed: false } : p,
-        ),
-      };
-    });
-    focusSidebarEntry(action === "restore" ? `[data-thread-id="${CSS.escape(thread.id)}"] .task-link` :
-      '[data-thread-id] [aria-current="page"]');
+  function projectRow(entry: ProjectEntry) {
+    const title = projectLabel(entry);
+    const members = tasks.filter(t => t.projectId === entry.id);
+    const running = members.find(t => controllableTurnId(t.id));
+    const active = task.projectId === entry.id;
+    return <div key={entry.id} className="thread-row" data-project-id={entry.id}
+      draggable={!locked && !entry.archived && renaming !== entry.id}
+      onDragStart={event => {
+        dragProject(entry.id);
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", entry.id);
+      }}
+      onDragEnd={() => { dragProject(undefined); highlightGroup(undefined); }}>
+      {renaming === entry.id ? renameField(entry.id, title, value => updateProject(entry, { title: value, customTitle: true })) :
+        <button className="task-link" aria-current={active ? "page" : undefined} disabled={locked}
+          title={title} onClick={() => selectProject(entry)}
+          onDoubleClick={() => setRenaming(entry.id)}>
+          <Icon name="compose"/><span>{title}</span>
+          {members.some(t => pendingByTask[t.id] || detachedTurns.current.has(t.id)) && <i className="working-pulse" aria-label="生成中"/>}
+          {!active && members.some(t => unreadDoneByTask[t.id]) && <i className="unread-dot" aria-label="有新回复"/>}
+        </button>}
+      {running && running.id !== task.id && <button className="chat-stop" onClick={() => pause(running.id)}>停止对话</button>}
+      {listen.stop(entry.id)}
+      <details className="thread-menu"><summary aria-label={title + " 作品操作"}><Icon name="more" size={16}/></summary>
+        <div onClick={event => { event.currentTarget.closest("details")!.open = false; }}>
+          {entry.archived ? <button disabled={locked} onClick={() => updateProject(entry, { archived: false })}>恢复作品</button> : <>
+            <button disabled={locked} onClick={() => updateProject(entry, { pinned: !entry.pinned })}>{entry.pinned ? "取消置顶" : "置顶"}</button>
+            <button disabled={locked} onClick={() => setRenaming(entry.id)}>重命名作品</button>
+            <button disabled={locked || projectBusy(entry.id)} onClick={() => forkProject(entry)}>派生作品</button>
+            <button disabled={locked || projectBusy(entry.id)} onClick={() => updateProject(entry, { archived: true })}>归档作品</button>
+          </>}
+          <button disabled={locked || projectBusy(entry.id)} onClick={() => askDeleteProject(entry)}>永久删除作品</button>
+        </div>
+      </details>
+    </div>;
   }
-  function threadRow(thread: Task) {
-    const title = threadLabel(thread, thread.id === task.id ? activeSummary : undefined);
-    const siblings = thread.archived ? [] : tasks.filter((t) =>
-      !t.archived &&
-      !!t.pinned === !!thread.pinned &&
-      (thread.pinned || t.projectId === thread.projectId) &&
-      (!t.placeholder || t.id === task.id || !canRestoreBlueprint(t)),
-    );
-    const siblingIndex = siblings.findIndex((t) => t.id === thread.id);
-    const dropPos = sidebarDrop?.kind === "thread" && sidebarDrop.id === thread.id ? sidebarDrop.position : undefined;
-    const isDragging = sidebarDrag?.kind === "thread" && sidebarDrag.id === thread.id;
-    return (
-      <div
-        className="thread-row"
-        key={thread.id}
-        data-thread-id={thread.id}
-        data-dragging={isDragging || undefined}
-        data-drop-position={dropPos}
-        draggable={!locked && !thread.archived && renaming !== thread.id}
-        onDragStart={(e) => {
-          if (locked || thread.archived || renaming === thread.id) return;
-          e.stopPropagation();
-          setSidebarDrag({ kind: "thread", id: thread.id });
-          e.dataTransfer.effectAllowed = "move";
-          e.dataTransfer.setData("text/plain", "thread:" + thread.id);
-        }}
-        onDragOver={(e) => {
-          if (thread.archived || sidebarDrag?.kind !== "thread" || sidebarDrag.id === thread.id) return;
-          e.preventDefault();
-          e.stopPropagation();
-          e.dataTransfer.dropEffect = "move";
-          const rect = e.currentTarget.getBoundingClientRect();
-          const position = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
-          setSidebarDrop({ kind: "thread", id: thread.id, position });
-        }}
-        onDragLeave={(e) => {
-          if (!e.currentTarget.contains(e.relatedTarget as Node | null) &&
-              sidebarDrop?.kind === "thread" && sidebarDrop.id === thread.id) {
-            setSidebarDrop(undefined);
-          }
-        }}
-        onDrop={(e) => {
-          if (thread.archived || sidebarDrag?.kind !== "thread" || sidebarDrag.id === thread.id) return;
-          e.preventDefault();
-          e.stopPropagation();
-          const rect = e.currentTarget.getBoundingClientRect();
-          const position = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
-          moveThread(sidebarDrag.id, thread.id, position);
-          clearSidebarDrag();
-        }}
-        onDragEnd={clearSidebarDrag}
-      >
-        {renaming === thread.id ? (
-          renameField(thread.id, title, (title) =>
-            setTasks((all) =>
-              all.map((t) => (t.id === thread.id ? { ...t, title, customTitle: true, placeholder:false } : t)),
-            ),
-          )
-        ) : (
-          <button
-            className="task-link"
-            aria-current={task.id === thread.id ? "page" : undefined}
-            disabled={locked}
-            title={thread.archived ? title : `${title}（拖动可排序，双击改名）`}
-            onClick={() => selectConversation(thread.id)}
-            onDoubleClick={(e) => {
-              if (locked || thread.archived) return;
-              e.preventDefault();
-              setRenaming(thread.id);
-            }}
-          >
-            {title}
-            {task.id !== thread.id &&
-              (pendingByTask[thread.id] ? (
-                <i className="working-pulse" aria-label="生成中" />
-              ) : (
-                unreadDoneByTask[thread.id] && (
-                  <i className="unread-dot" aria-label="有新回复" />
-                )
-              ))}
-          </button>
-        )}
-        {thread.id !== task.id && controllableTurnId(thread.id) &&
-          <button type="button" className="refine-stop chat-stop" aria-label={"停止后台对话 " + title}
-            onClick={() => pause(thread.id)}>停止对话</button>}
-        {listen.stop(thread.id)}
-        <details className="thread-menu">
-          <summary aria-label={title + " 对话操作"}><Icon name="more" size={16}/></summary>
-          <div
-            onClick={(e) => {
-              const menu = e.currentTarget.closest("details")!;
-              menu.open = false;
-              menu.querySelector("summary")?.focus();
-            }}
-          >
-            {thread.archived ? (
-              <button
-                disabled={locked}
-                onClick={() => changeThread(thread, "restore")}
-              >
-                恢复
-              </button>
-            ) : (
-              <>
-                <button
-                  disabled={locked}
-                  onClick={() => {
-                    setTasks((all) =>
-                      all.map((t) =>
-                        t.id === thread.id ? { ...t, placeholder:false, pinned: !t.pinned } : t,
-                      ),
-                    );
-                    focusSidebarEntry(`[data-thread-id="${CSS.escape(thread.id)}"] .task-link`);
-                  }}
-                >
-                  {thread.pinned ? "取消置顶" : "置顶"}
-                </button>
-                {siblings.length > 1 && (
-                  <>
-                    <button
-                      disabled={locked || siblingIndex <= 0}
-                      onClick={() => shiftThread(thread.id, -1)}
-                    >
-                      上移对话
-                    </button>
-                    <button
-                      disabled={locked || siblingIndex < 0 || siblingIndex >= siblings.length - 1}
-                      onClick={() => shiftThread(thread.id, 1)}
-                    >
-                      下移对话
-                    </button>
-                  </>
-                )}
-                <button
-                  disabled={
-                    locked ||
-                    !!pendingByTask[thread.id] ||
-                    !!thread.queue?.length
-                  }
-                  onClick={async () => {
-                    setManaging(true);
-                    try {
-                      const fork = await window.desktop.forkProject(thread.id);
-                      addThread(thread.projectId, {
-                        ...fork,
-                        messages: thread.messages,
-                        replies: thread.replies,
-                        turnIds: thread.turnIds,
-                        sentAt: thread.sentAt,
-                        projectId: thread.projectId,
-                        title: title + " · 分支",
-                        customTitle: true,
-                        draft: "",
-                        pinned: false,
-                      });
-                    } catch (error) {
-                      window.alert(String(error));
-                    } finally {
-                      setManaging(false);
-                    }
-                  }}
-                >
-                  派生分支
-                </button>
-                <button
-                  disabled={locked}
-                  onClick={() => setRenaming(thread.id)}
-                >
-                  重命名对话
-                </button>
-                <button
-                  disabled={locked}
-                  onClick={() => changeThread(thread, "archive")}
-                >
-                  归档
-                </button>
-              </>
-            )}
-            <button
-              disabled={
-                locked ||
-                !!pendingByTask[thread.id] ||
-                !!thread.queue?.length
-              }
-              onClick={async () => {
-                if (
-                  !window.confirm(`永久删除「${title}」及其本地工程？`)
-                )
-                  return;
-                setManaging(true);
-                try {
-                  await window.desktop.deleteProject({ projectId: thread.id, confirmDeleteProject: true });
-                  removeAuditionNotes(thread.id);
-                  changeThread(thread, "delete");
-                } catch (e) {
-                  window.alert(String(e));
-                } finally {
-                  setManaging(false);
-                }
-              }}
-            >
-              {thread.archived ? "永久删除" : "删除对话"}
-            </button>
-          </div>
-        </details>
-      </div>
-    );
-  }
-  const activeTitle = threadLabel(task, activeSummary);
+  const activeTitle = threadLabel(task);
   const songTitle = projectTitle(activeSummary?.name);
-  const threadStatus = task.archived
-    ? (task.customTitle ? `${activeTitle} · 已归档` : "已归档")
-    : task.customTitle && activeTitle !== (songTitle ?? "") ? activeTitle : undefined;
   const conflict = Object.hasOwn(conflicts, task.id) ? lockGuidance(conflicts[task.id] ?? undefined, activeSummary) : undefined;
   const dismissConflict = () => setConflicts(previous => {
     const { [task.id]: _, ...rest } = previous;
     return rest;
   });
-  const blocked = !!(task.archived || pending || detachedTurn || sync?.diskReopenRequired);
-  const listen = useListen(task.id, task.modelPick, activeSummary, blocked);
+  const blocked = !!(writeBlocked || pending || detachedTurn || sync?.diskReopenRequired);
+  const listen = useListen(task.projectId, task.modelPick, activeSummary, blocked);
   // Sync events precede the debounced summary refresh after manual edits.
   const mixHead = activeSummary && (sync?.revision ?? 0) <= activeSummary.revision ? activeSummary : undefined;
   const rollbackLock = useRef(false);
   const [rollingBackMix, setRollingBackMix] = useState(false);
   const [rollbackError, setRollbackError] = useState<{ taskId: string; group: string; message: string }>();
-  const mix = useMixOptimization(task.id, task.modelPick, mixHead, blocked || rollingBackMix, sync?.pendingMix);
+  const mix = useMixOptimization(task.projectId, task.modelPick, mixHead, blocked || rollingBackMix, sync?.pendingMix);
   const committedMix = mix.result?.state === "COMMITTED" ? mix.result : undefined;
   const mixGroup = committedMix?.group_id;
   const history = mixHead?.edit_history;
   const canRollbackMix = !!mixGroup && mixHead?.revision === committedMix?.revision && history?.undo_group_id === mixGroup;
   const mixRolledBack = !!mixGroup && (history?.redo_group_ids?.includes(mixGroup) || history?.redo_group_id === mixGroup);
-  const rollbackBlocked = mix.busy || mix.pending || !!sync?.activeTurnId || !!sync?.pendingSaveTurnId;
+  const rollbackBlocked = writeBlocked || mix.busy || mix.pending || !!sync?.activeTurnId || !!sync?.pendingSaveTurnId;
   async function rollbackMix() {
     if (!canRollbackMix || rollbackBlocked || rollbackLock.current || !mixGroup || !mixHead) return;
     rollbackLock.current = true;
@@ -2270,7 +2087,7 @@ function App() {
     setRollbackError(undefined);
     const id = task.id;
     try {
-      await window.desktop.edit(id, "", "undo", [], mixHead.revision, mixGroup);
+      await window.desktop.edit(threadAddress(task), "", "undo", [], mixHead.revision, mixGroup);
       if (activeId.current === id) bump(n => n + 1);
     } catch (error) {
       setRollbackError({ taskId: id, group: mixGroup, message: versionError(error, "撤销混音失败，请核对版本历史。") });
@@ -2287,12 +2104,11 @@ function App() {
     {rollbackError && rollbackError.taskId === task.id && rollbackError.group === mixGroup && !mixRolledBack &&
       <p role="alert">{rollbackError.message}</p>}
   </> };
-  const modelControls = <ModelSettings key={task.id} settingsRef={modelSettings} id={task.id} archived={!!task.archived}
+  const modelControls = <ModelSettings key={task.id} settingsRef={modelSettings} id={task.projectId} archived={viewArchived}
     pick={task.modelPick} choose={modelPick=>patch({modelPick})} effective={p=>{effectiveModel.current=p}}
     onChanged={ready=>{setModel(ready);if(ready)guide("")}}
     prefs={{...listen.preferences,ptc,setPtc,notifySound,setNotifySound,notifyDesktop,setNotifyDesktop,skills,onSkillsChange:setSkills,style:replyStyle,setStyle:setReplyStyle}}/>;
-  const songControls = <SongBar key={`song-${task.id}`} id={task.id} summary={activeSummary} title={songTitle}
-    threadStatus={workspaceView === "studio" ? undefined : threadStatus}
+  const songControls = <SongBar key={`song-${task.id}`} id={task.projectId} summary={activeSummary} title={songTitle}
     disabled={blocked || locked || !!sync?.pendingSaveTurnId}
     frozen={!!sync?.invariants?.lockedScopes.some(lock => lock.target === "all")}
     refresh={() => bump(n => n + 1)} openHistory={() => openVersionHistory()}/>;
@@ -2300,15 +2116,15 @@ function App() {
   const canStop = !!(detachedTurn || (pending && turns.current.get(task.id)?.cancellable));
   const willQueue = !!(pending || detachedTurn || task.queue?.length);
   return (
-    <main className="desktop-shell" data-workspace-view={workspaceView} data-compact={compact}
+    <main className="desktop-shell" data-project-id={task.projectId} data-thread-id={task.id} data-workspace-view={workspaceView} data-compact={compact}
       style={{ paddingRight: frameInset }}>
       {listen.dialog}
       {optimization.dialog}
-      {versionPanelOpen && <VersionHistory key={task.id} id={task.id} target={versionPanel.target}
+      {versionPanelOpen && <VersionHistory key={task.id} id={task.projectId} target={versionPanel.target}
         summary={activeSummary} revision={currentRevision} generation={generation}
         mixPending={optimization.pending}
-        restoreBlocked={sync?.diskReopenRequired ? "请重新打开工程后再恢复版本。" :
-          pending || detachedTurn || sync?.activeTurnId || sync?.pendingSaveTurnId ? "请先结束对话并保存当前工程。" : undefined}
+        restoreBlocked={readOnlyReason ?? (task.archived ? "请先恢复对话。" : undefined) ?? (sync?.diskReopenRequired ? "请重新打开工程后再恢复版本。" :
+          pending || detachedTurn || sync?.activeTurnId || sync?.pendingSaveTurnId ? "请先结束对话并保存当前工程。" : undefined)}
         close={() => setVersionPanel(undefined)}
         openMixer={() => {
           setVersionPanel(undefined);
@@ -2330,8 +2146,9 @@ function App() {
         <button type="button" onClick={dismissConflict}>关闭</button>
       </div>}
       {searchOpen && <ConversationSearch
-        tasks={tasks.map(t => ({ ...t, title: threadLabel(t, t.id === task.id ? activeSummary : undefined) }))}
-        projects={projects} select={selectConversation} close={closeSearch}/>}
+        tasks={tasks.map(t => ({ ...t, title: threadLabel(t) }))}
+        projects={projects.map(p => ({ ...p, title: projectLabel(p) }))} groups={groups}
+        select={id => void selectConversation(id)} close={closeSearch}/>}
       {/* Arranger keyboard handling and export focus recovery use this container. */}
       <div className="window-bar">
         <button ref={navToggle} className="corner-control sidebar-toggle" type="button"
@@ -2347,16 +2164,26 @@ function App() {
             toggleStudio();
           }}><Icon name={returnToChat ? "back" : "arrange"}/><span>{returnToChat ? "对话" : "编曲台"}</span></button>
       </div>
-      {task.archived && modelControls}
+      {viewArchived && modelControls}
       <dialog className="new-project-dialog" aria-label="新建分组" ref={projectDialog}>
-        <form onSubmit={e=>{e.preventDefault();void createProject()}}>
+        <form onSubmit={e=>{e.preventDefault();void createGroup()}}>
           <h2>新建分组</h2><p>把相关曲目收在一起，每首曲目拥有独立的工程和对话。</p>
           <label>分组名称<input autoFocus maxLength={100} placeholder="例如：冬日组曲" value={projectName} onChange={e=>nameProject(e.target.value)}/></label>
-          <button type="button" onClick={()=>void createProject(true)}>选择项目文件夹…</button>
+          <button type="button" onClick={()=>void createGroup(true)}>选择项目文件夹…</button>
           <footer><button type="button" onClick={()=>projectDialog.current?.close()}>取消</button>
           <button className="primary" disabled={!projectName.trim()}>创建分组</button></footer>
         </form>
       </dialog>
+      {deletingProject && <dialog className="new-project-dialog" ref={deleteDialog} aria-label="永久删除作品"
+        onClose={() => confirmProjectDeletion(undefined)}>
+        <form onSubmit={event => { event.preventDefault(); void deleteProject(); }}>
+          <h2>永久删除「{projectLabel(deletingProject)}」</h2>
+          <label>输入作品 ID 确认删除 <code>{deletingProject.id}</code>
+            <input autoFocus autoComplete="off" value={deleteConfirmation} onChange={e => setDeleteConfirmation(e.target.value)}/></label>
+          <footer><button type="button" disabled={locked} onClick={() => deleteDialog.current?.close()}>取消</button>
+            <button disabled={locked || deleteConfirmation !== deletingProject.id}>永久删除作品</button></footer>
+        </form>
+      </dialog>}
       {compact && nav && <div className="sidebar-backdrop" aria-hidden="true" onClick={() => setNav(false)} />}
       <nav id="project-sidebar" className="project-sidebar" ref={sidebar} hidden={!nav}
         aria-label="项目导航" style={{ width: sidebarWidth }} onBlur={event => {
@@ -2365,7 +2192,7 @@ function App() {
         }}>
         <div className="sidebar-actions">
           <button className="new-chat-action" disabled={locked} title="新建工程 (Ctrl/⌘+N)"
-            onClick={() => void newChat(task.projectId)}><Icon name="compose"/>新建工程</button>
+            onClick={() => void newChat(project.groupId)}><Icon name="compose"/>新建工程</button>
           <button className="open-project" disabled={locked} onClick={() => void openProject()} title="导入工程副本，保留原件">
             <Icon name="folder"/>打开工程
           </button>
@@ -2373,10 +2200,10 @@ function App() {
             onClick={openSearch}><Icon name="search"/>搜索对话</button>
         </div>
         <div className="sidebar-projects">
-          {tasks.some(t => t.pinned && !t.archived) && <section className="pinned-list" aria-label="已置顶">
-            <small>已置顶</small>{tasks.filter(t => t.pinned && !t.archived).map(threadRow)}
+          {projects.some(p => p.pinned && !p.archived) && <section className="pinned-list" aria-label="已置顶">
+            <small>已置顶</small>{projects.filter(p => p.pinned && !p.archived).map(projectRow)}
           </section>}
-          <div className="projects-label"><span>项目</span>
+          <div className="projects-label"><span>作品</span>
             <button aria-label="新建分组" title="新建分组" disabled={locked}
               onClick={() => { nameProject(""); projectDialog.current?.showModal(); }}><Icon name="plus" size={15}/></button>
           </div>
@@ -2384,149 +2211,50 @@ function App() {
             {window.desktop.showOfflineExample && <button type="button" className="open-example" disabled={locked}
               onClick={() => void openProject(true)} title="新建独立副本并试听《潮汐来信》">
               <Icon name="sound"/>打开离线示例工程</button>}
-            {[...projects.filter((p) => p.pinned), ...projects.filter((p) => !p.pinned)].map((project) => {
-              const groupSiblings = projects.filter((p) => !!p.pinned === !!project.pinned);
-              const groupIndex = groupSiblings.findIndex((p) => p.id === project.id);
-              const projectDrop = sidebarDrop?.kind === "project" && sidebarDrop.id === project.id ? sidebarDrop.position : undefined;
-              const isProjectDragging = sidebarDrag?.kind === "project" && sidebarDrag.id === project.id;
-              return (
-              <section
-                key={project.id}
-                className="project-folder"
-                data-project-id={project.id}
-                data-pinned={project.pinned || undefined}
-                data-dragging={isProjectDragging || undefined}
-              >
-                <div
-                  className="project-heading"
-                  data-drop-position={projectDrop}
-                  draggable={!locked && renaming !== project.id}
-                  onDragStart={(e) => {
-                    if (locked || renaming === project.id) return;
-                    e.stopPropagation();
-                    setSidebarDrag({ kind: "project", id: project.id });
-                    e.dataTransfer.effectAllowed = "move";
-                    e.dataTransfer.setData("text/plain", "project:" + project.id);
+            {[...groups.filter(g => g.pinned), ...groups.filter(g => !g.pinned)].map(group =>
+              <section key={group.id} className="project-folder" data-group-id={group.id}>
+                <div className="project-heading" data-drop-position={dropGroup === group.id ? "inside" : undefined}
+                  onDragOver={event => {
+                    if (!draggedProject || locked) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                    highlightGroup(group.id);
                   }}
-                  onDragOver={(e) => {
-                    if (!sidebarDrag) return;
-                    if (sidebarDrag.kind === "project") {
-                      if (sidebarDrag.id === project.id) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      e.dataTransfer.dropEffect = "move";
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const position = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
-                      setSidebarDrop({ kind: "project", id: project.id, position });
-                    } else if (sidebarDrag.kind === "thread") {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      e.dataTransfer.dropEffect = "move";
-                      setSidebarDrop({ kind: "project", id: project.id, position: "inside" });
-                    }
+                  onDragLeave={event => {
+                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) highlightGroup(undefined);
                   }}
-                  onDragLeave={(e) => {
-                    if (!e.currentTarget.contains(e.relatedTarget as Node | null) &&
-                        sidebarDrop?.kind === "project" && sidebarDrop.id === project.id) {
-                      setSidebarDrop(undefined);
-                    }
-                  }}
-                  onDrop={(e) => {
-                    if (!sidebarDrag) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (sidebarDrag.kind === "project" && sidebarDrag.id !== project.id) {
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const position = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
-                      moveProject(sidebarDrag.id, project.id, position);
-                    } else if (sidebarDrag.kind === "thread") {
-                      moveThreadToProject(sidebarDrag.id, project.id);
-                    }
-                    clearSidebarDrag();
-                  }}
-                  onDragEnd={clearSidebarDrag}
-                >
-                  {renaming === project.id ? (
-                    renameField(project.id, project.title, (title) =>
-                      setWorkspace((w) => ({
-                        ...w,
-                        projects: w.projects.map((p) =>
-                          p.id === project.id ? { ...p, title } : p,
-                        ),
-                      })),
-                    )
-                  ) : (
-                    <button
-                      aria-expanded={!project.collapsed}
-                      title={`${project.title}（拖动可排序，双击改名）`}
-                      onClick={() =>
-                        setWorkspace((w) => ({
-                          ...w,
-                          projects: w.projects.map((p) =>
-                            p.id === project.id
-                              ? { ...p, collapsed: !p.collapsed }
-                              : p,
-                          ),
-                        }))
-                      }
-                      onDoubleClick={(e) => {
-                        if (locked) return;
-                        e.preventDefault();
-                        setRenaming(project.id);
-                      }}
-                    >
-                      <Icon name={project.collapsed ? "next" : "down"} size={12}/>
-                      <Icon name="folder" size={14}/>
-                      <span>{project.title}</span>
-                      {project.pinned && <i className="pin-badge" aria-label="已置顶"><Icon name="pin" size={11}/></i>}
-                    </button>
-                  )}
-                  <button
-                    className="folder-quick-new"
-                    aria-label={project.title + " · 新建曲目"}
-                    title="新建曲目"
-                    disabled={locked}
-                    onClick={() => void newChat(project.id)}
-                  >
-                    <Icon name="compose" size={14}/>
-                  </button>
-                  <details className="thread-menu folder-menu"><summary aria-label={project.title+" 项目操作"}><Icon name="more" size={14}/></summary>
-                    <div onClick={e => {
-                      const menu = e.currentTarget.closest("details")!;
-                      menu.open = false;
-                      menu.querySelector("summary")?.focus();
-                    }}>
-                      <button disabled={locked} onClick={()=>void newChat(project.id)}>在此分组新建曲目</button>
-                      <button disabled={locked} onClick={()=>togglePinProject(project.id)}>{project.pinned ? "取消置顶" : "置顶分组"}</button>
-                      {groupSiblings.length > 1 && (
-                        <>
-                          <button disabled={locked || groupIndex <= 0} onClick={()=>shiftProject(project.id, -1)}>上移分组</button>
-                          <button disabled={locked || groupIndex < 0 || groupIndex >= groupSiblings.length - 1} onClick={()=>shiftProject(project.id, 1)}>下移分组</button>
-                        </>
-                      )}
-                      <button disabled={locked} onClick={()=>setRenaming(project.id)}>重命名分组</button>
-                      {project.id !== defaultProject.id && (
-                        <button disabled={locked} onClick={() => {
-                          const count = tasks.filter((t) => t.projectId === project.id && !t.archived).length;
-                          if (count > 0 && !window.confirm(`删除分组「${project.title}」？组内 ${count} 个对话将移回默认分组。`)) return;
-                          deleteProject(project.id);
-                        }}>删除分组</button>
-                      )}
-                    </div></details>
+                  onDrop={event => {
+                    event.preventDefault();
+                    const entry = projects.find(p => p.id === draggedProject);
+                    if (entry && entry.groupId !== group.id) updateProject(entry, { groupId: group.id });
+                    dragProject(undefined);
+                    highlightGroup(undefined);
+                  }}>
+                  {renaming === group.id ? renameField(group.id, group.title, title => saveGroup({ ...group, title })) :
+                    <button aria-expanded={!group.collapsed} title={group.title}
+                      onClick={() => saveGroup({ ...group, collapsed: !group.collapsed })}
+                      onDoubleClick={() => setRenaming(group.id)} disabled={locked}>
+                      <Icon name={group.collapsed ? "next" : "down"} size={12}/><Icon name="folder" size={14}/>
+                      <span>{group.title}</span>
+                      {group.pinned && <i className="pin-badge" aria-label="已置顶"><Icon name="pin" size={11}/></i>}
+                    </button>}
+                  <button className="folder-quick-new" aria-label={group.title + " · 新建曲目"} title="新建曲目" disabled={locked}
+                    onClick={() => void newChat(group.id)}><Icon name="compose" size={14}/></button>
+                  <details className="thread-menu folder-menu"><summary aria-label={group.title + " 分组操作"}><Icon name="more" size={14}/></summary>
+                    <div onClick={event => { event.currentTarget.closest("details")!.open = false; }}>
+                      <button disabled={locked} onClick={() => void newChat(group.id)}>在此分组新建曲目</button>
+                      <button disabled={locked} onClick={() => saveGroup({ ...group, pinned: !group.pinned })}>
+                        {group.pinned ? "取消置顶" : "置顶分组"}</button>
+                      <button disabled={locked} onClick={() => setRenaming(group.id)}>重命名分组</button>
+                      {group.id !== defaultGroup.id && <button disabled={locked} onClick={() => deleteGroup(group)}>删除分组</button>}
+                    </div>
+                  </details>
                 </div>
-                {!project.collapsed &&
-                  tasks
-                    .filter(
-                      t => t.projectId === project.id && !t.archived && !t.pinned &&
-                        (!t.placeholder || t.id === task.id || !canRestoreBlueprint(t)),
-                    )
-                    .map(threadRow)}
-              </section>
-              );
-            })}
-            {tasks.some(t => t.archived) && <details>
-              <summary>已归档对话</summary>
-              {tasks.filter(t => t.archived).map(threadRow)}
+                {!group.collapsed && projects.filter(p => p.groupId === group.id && !p.archived && !p.pinned).map(projectRow)}
+              </section>)}
+            {projects.some(p => p.archived) && <details>
+              <summary>已归档作品</summary>
+              {projects.filter(p => p.archived).map(projectRow)}
             </details>}
           </div>
         </div>
@@ -2547,12 +2275,22 @@ function App() {
       <section className={"work" + (!task.messages.length && !task.archived ? " new-conversation" : "")}>
         <header>
           {workspaceView !== "studio" && songControls}
-          <RunPanel key={`run-${task.id}`} id={task.id} sync={sync} />
+          <ThreadMenu key={task.projectId} active={task.id} title={activeTitle}
+            threads={byLastAccess(tasks.filter(t => t.projectId === task.projectId)).map(t => ({
+              id: t.id, title: threadLabel(t), archived: t.archived,
+            }))}
+            disabled={locked} projectArchived={!!project.archived} pending={projectBusy(task.projectId)}
+            onSelect={id => void selectConversation(id)} onNew={newThread} onRename={renameThread}
+            onAction={(id, action) => {
+              const thread = tasks.find(t => t.id === id);
+              if (thread) changeThread(thread, action);
+            }}/>
+          <RunPanel key={`run-${task.id}`} id={task.projectId} threadId={task.id} sync={sync} />
           <details className="thread-menu chat-menu" hidden={!task.messages.length}>
             <summary aria-label="聊天操作"><Icon name="more" size={16}/></summary>
             <div>
               <button
-                disabled={locked || !!pending || !!task.queue?.length || task.archived}
+                disabled={writeBlocked || !!pending || !!task.queue?.length}
                 onClick={(event) => {
                   event.currentTarget.closest("details")!.open = false;
                   send("/compact");
@@ -2562,7 +2300,7 @@ function App() {
               </button>
               <button
                 disabled={
-                  locked ||
+                  writeBlocked ||
                   !!pending ||
                   !!task.queue?.length ||
                   task.archived
@@ -2578,6 +2316,7 @@ function App() {
             </div>
           </details>
         </header>
+        {readOnlyReason && <p className="thread-readonly" role="status">{readOnlyReason}</p>}
         {commandAudio && !versionPanelOpen && !vocalEditorTarget && (
           <audio ref={commandPlayer} aria-label="命令试听" controls autoPlay src={commandAudio} />
         )}
@@ -2607,6 +2346,7 @@ function App() {
               const turnId = task.turnIds?.[i];
               const vocalCard = turnId ? vocalCards[task.id]?.[turnId] : undefined;
               const turnActivity = live ? activeActivity : task.activity?.[i];
+              const recovery = recoverySource(i);
               const settledReply = task.replies?.[i] !== undefined || task.paused?.[i] || task.interrupted?.[i] || task.failures?.[i];
               return <div key={i}>
                 {task.resets?.includes(i) && (
@@ -2630,7 +2370,7 @@ function App() {
                       {copyFeedback === `${task.id}:${i}:user` ? "已复制" : "复制"}
                     </button>
                     <button
-                      disabled={task.archived || locked}
+                      disabled={viewArchived || locked}
                       onClick={() => {
                         setHistoryPreview(undefined);
                         patch({ draft: m });
@@ -2680,13 +2420,10 @@ function App() {
                               </div>
                             </details>
                             <div className="reply-actions">
-                              <button disabled={locked || task.archived || !!pending} onClick={() => {
+                              {!failure.resume && !task.sealedRecovery && <button disabled={writeBlocked || !!pending} onClick={() => {
                                 if (failure.code === "history_save_pending") void retrySave(i);
-                                else if (failure.resume) continueTurn(i);
                                 else send(m, true, originalSelection(i), task.readOnlyTurns?.[i], task.creationModes?.[i] ?? "direct");
-                              }}>
-                                {failure.code === "history_save_pending" ? "补存记录" : failure.resume ? "继续对话" : "重试"}
-                              </button>
+                              }}>{failure.code === "history_save_pending" ? "补存记录" : "重试"}</button>}
                               <button onClick={() => modelSettings.current?.open()}>模型设置</button>
                             </div>
                           </fieldset>
@@ -2696,7 +2433,7 @@ function App() {
                         {!live && !!task.replies?.[i] && <Markdown text={task.replies[i]} />}
                       </div>
                       {!live && vocalCard && <VocalRetuneComparison key={vocalCard.txn_id}
-                        taskId={task.id} card={vocalCard} summary={activeSummary} blocked={blocked || locked}
+                        taskId={task.projectId} card={vocalCard} summary={activeSummary} blocked={blocked || locked}
                         onOpen={openVocalCandidateEditor} />}
                       {!live && turnActivity?.projectResult && (() => {
                         const result = turnActivity.projectResult;
@@ -2715,15 +2452,11 @@ function App() {
                           {listen.controls(result.revision)}
                         </div>;
                       })()}
-                      {!task.failures?.[i] && (task.paused?.[i] || task.interrupted?.[i]) && (
-                        <button
-                          className="continue-chat"
-                          disabled={locked || task.archived || !!pending}
-                          onClick={() => continueTurn(i)}
-                        >
-                          继续对话
-                        </button>
-                      )}
+                      {!live && recovery && (task.failures?.[i]?.resume || task.paused?.[i] || task.interrupted?.[i]) &&
+                        <RecoveryCard key={recovery.turnId} id={task.projectId} source={recovery}
+                          revision={currentRevision} sealed={task.sealedRecovery}
+                          disabled={writeBlocked || !!pending || !!sync?.pendingSaveTurnId}
+                          onContinue={continueRecovery}/>}
                       {settledReply && <div className="reply-actions">
                         <button
                           title={copyFeedback === `${task.id}:${i}:assistant` ? "已复制" : "复制回复"}
@@ -2742,10 +2475,10 @@ function App() {
                         )}
                         {!task.failures?.[i] && !task.interrupted?.[i] && !task.paused?.[i] && (
                           <>
-                            {!m.startsWith("/") && <button title="重新生成说明" aria-label="重新生成说明" disabled={locked || task.archived} onClick={() => send(
+                            {!m.startsWith("/") && <button title="重新生成说明" aria-label="重新生成说明" disabled={writeBlocked || task.sealedRecovery} onClick={() => send(
                               "根据已完成的操作记录重新说明，不要修改工程。原请求：" + m.slice(0, 4000) + "\n当时的回复：" + (task.replies?.[i] ?? "").slice(0, 4000), false, originalSelection(i), true, task.creationModes?.[i] ?? "direct",
                             )}><Icon name="reset" size={15}/></button>}
-                            <details className="thread-menu replay-menu"><summary aria-label="更多回复操作" title="更多回复操作"><Icon name="more" size={16}/></summary><div><button disabled={locked || task.archived} onClick={e => {e.currentTarget.closest("details")!.open=false;send(m, false, originalSelection(i), task.readOnlyTurns?.[i], task.creationModes?.[i] ?? "direct")}}>再次执行原请求</button></div></details>
+                            <details className="thread-menu replay-menu"><summary aria-label="更多回复操作" title="更多回复操作"><Icon name="more" size={16}/></summary><div><button disabled={writeBlocked || task.sealedRecovery} onClick={e => {e.currentTarget.closest("details")!.open=false;send(m, false, originalSelection(i), task.readOnlyTurns?.[i], task.creationModes?.[i] ?? "direct")}}>再次执行原请求</button></div></details>
                           </>
                         )}
                       </div>}
@@ -2772,7 +2505,7 @@ function App() {
             <Icon name="down" size={16} /> 返回最新
           </button>
         )}
-        {!task.archived && (
+        {!viewArchived && (
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -2906,8 +2639,8 @@ function App() {
             </div>}
             {sync?.ledger?.gap && <p role="status">运行记录有缺口（{sync.ledger.gap}），工程操作仍可继续。</p>}
             {sync?.diskReopenRequired && <p role="alert">工程写入结果待核对。
-              <button type="button" disabled={!!sync.activeTurnId}
-                onClick={() => void window.desktop.reopen(task.id).catch(e => guide(String(e)))}>重新打开并核对磁盘</button>
+              <button type="button" disabled={writeBlocked || !!sync.activeTurnId}
+                onClick={() => void window.desktop.reopen(threadAddress(task)).catch(e => guide(String(e)))}>重新打开并核对磁盘</button>
             </p>}
             {sync?.historyNotice && <p role="status">{sync.historyNotice}</p>}
             {guidance && (
@@ -2965,6 +2698,7 @@ function App() {
                     : "描述你想创作的音乐，输入 / 查看命令…"
               }
               value={draft}
+              readOnly={writeBlocked}
               onChange={(e) => {
                 patch({ draft: e.target.value });
                 setComposerCaret(e.target.selectionStart ?? e.target.value.length);
@@ -3134,10 +2868,11 @@ function App() {
               <SkillPopover
                 skills={skills}
                 onToggleProjectPin={async (skillId, pinned) => {
+                  if (writeBlocked) return;
                   const target = skills.find(s => s.id === skillId);
                   const expected = target ? { source: target.source, bodySha256: target.bodySha256 } : undefined;
                   const next = await window.desktop.skills.setProjectPinned(
-                    task.id,
+                    task.projectId,
                     skillId,
                     pinned,
                     expected,
@@ -3153,7 +2888,7 @@ function App() {
                 </button>
               )}
               {(!canStop || !!composerPrompt.trim()) && <button className="submit-turn"
-                disabled={!composerPrompt.trim()}
+                disabled={writeBlocked || !composerPrompt.trim()}
                 aria-label="发送"
                 title={willQueue ? "加入待发送队列" : "发送"}
               >
@@ -3163,7 +2898,7 @@ function App() {
           </form>
         )}
       </section>
-      {blueprintTask === task.id && !task.archived && <BlueprintModal initial={task.blueprint}
+      {blueprintTask === task.id && !writeBlocked && <BlueprintModal initial={task.blueprint}
         enabled={!!task.blueprintEnabled || !filledBlueprint.length}
         close={closeBlueprint}
         save={(blueprint, blueprintEnabled) => {
@@ -3224,6 +2959,8 @@ function App() {
                 ×
               </button>}
             </header>
+            {workspaceView === "studio" && readOnlyReason && <p className="thread-readonly" role="status">{readOnlyReason}</p>}
+            <div className="studio-content" inert={writeBlocked}>
             <Arranger
               playRequest={playRequest?.id === task.id ? playRequest : undefined}
               onPlayRequestHandled={() => requestPlay(undefined)}
@@ -3239,7 +2976,7 @@ function App() {
               onOpenVocalEditor={openVocalEditor}
               listenControls={listen.controls()}
               key={task.id}
-              id={task.id}
+              id={task.projectId}
               generation={generation}
               invariants={sync?.invariants}
               onChatSelection={updateEditorScope}
@@ -3263,7 +3000,7 @@ function App() {
                   onReferenceChange={referenceChanged}
                   onUseReference={!styleDisabled && !willQueue && !locked ? useReference : undefined}
                   modelPick={task.modelPick}
-                  id={task.id}
+                  id={task.projectId}
                   onClose={closeReference}
                   onUseAuditionNote={bringAuditionNoteToChat}
                   onSkillsChanged={setSkills}
@@ -3276,7 +3013,7 @@ function App() {
                 {!soundBrowserCollapsed && studioDockHandle}
                 <SoundBrowser
                   key={task.id + ":" + (dock.track?.track_id ?? "create")}
-                  id={task.id}
+                  id={task.projectId}
                   track={dock.track}
                   collapsed={soundBrowserCollapsed}
                   onCollapsedChange={setSoundBrowserCollapsed}
@@ -3291,10 +3028,38 @@ function App() {
                 />
               </>
             )}
+            </div>
           </section>
         </>
       )}
     </main>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+async function loadWorkspace(): Promise<Workspace> {
+  const legacy: { workspace?: string; tasks?: string } = {};
+  try {
+    legacy.workspace = localStorage.getItem(workspaceKey) ?? undefined;
+    legacy.tasks = localStorage.getItem("music-tasks") ?? undefined;
+  } catch {}
+  const stored: ThreadWorkspace = await window.desktop.listWorkspace(
+    legacy.workspace || legacy.tasks ? Object.fromEntries(Object.entries(legacy).filter(([, value]) => value !== undefined)) : undefined);
+  let manifests = stored.projects;
+  let selected = manifests.find(m => m.project.id === stored.activeProjectId);
+  if (!selected) {
+    selected = await window.desktop.initWorkspaceProject(crypto.randomUUID(), defaultGroup.id);
+    manifests = [...manifests, selected];
+  }
+  let workspace: Workspace = { groups: stored.groups, projects: [], tasks: [], active: selected.activeThreadId };
+  for (const manifest of manifests) workspace = mergeManifest(workspace, manifest);
+  return workspace;
+}
+
+function DesktopApp() {
+  const [workspace, setWorkspace] = useState<Workspace>();
+  const [error, setError] = useState("");
+  useEffect(() => { void loadWorkspace().then(setWorkspace, e => setError(String(e))); }, []);
+  return workspace ? <App initial={workspace}/> :
+    <main className="desktop-shell"><p role={error ? "alert" : "status"}>{error || "正在打开工作区…"}</p></main>;
+}
+
+createRoot(document.getElementById("root")!).render(<DesktopApp />);

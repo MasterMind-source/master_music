@@ -20,6 +20,7 @@ import type { VersionPage, ProjectVersion, ImportedSample, SampleProgress, BassP
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import { projectFolders } from "./project-folders";
 import { createThreadStore } from "./thread-store";
+import type { SavedTask, ThreadDraftState } from "./workspace-task";
 import { modelConnection } from "./model-connection";
 import { connectionFetch } from "./network";
 import { Telemetry } from "./telemetry";
@@ -664,10 +665,11 @@ export function installProjects(
     return await withProjectStorage(root, resources(), (ownsProject: () => boolean) =>
       work(createThreadStore(folders, key => key === id && ownsProject()), root)) as T;
   }
-  async function readProjectManifest(id: string) {
+  async function readProjectManifest(id: string, legacy?: SavedTask, groupId?: string) {
     return workspace.readManifest(id).catch(async error => {
       if (error.message !== "thread_manifest_missing") throw error;
-      return withStoredProject(id, async store => store.migrateProject(id, undefined, await folders.folderOf(id)));
+      if (legacy) await mkdir(await folders.directory(id), { recursive: true, mode: 0o700 });
+      return withStoredProject(id, async store => store.migrateProject(id, legacy, groupId ?? await folders.folderOf(id)));
     });
   }
   const media = new PreviewMedia();
@@ -753,6 +755,12 @@ export function installProjects(
   });
   const deleted = new Set<string>();
   const sessions = new Map<string, Session>();
+  function editWorkspaceProject<T>(id: string, work: (store: typeof workspace) => Promise<T>) {
+    const entry = sessions.get(id);
+    // The project queue keeps this session resident and its writer lease held.
+    return entry ? work(createThreadStore(folders, key => key === id && sessions.get(id) === entry))
+      : withStoredProject(id, work);
+  }
   const queues = new Map<string, Promise<void>>();
   const chatTurns = new Map<string, Map<string, EnqueuedTurn>>();
   let opening = Promise.resolve();
@@ -2152,13 +2160,26 @@ export function installProjects(
     if (!trustedSender(event) || closing) throw Error("invalid_workspace_request");
     if (op === "deleteGroup" && args.length === 1 && isScopeIdentifier(args[0], 256))
       return workspace.deleteGroup(args[0]);
-    if (op !== "listWorkspace" || args.length) throw Error("invalid_workspace_request");
-    for (const { id } of await folders.discover()) {
-      await enqueue(id, async () => {
-        if (!deleted.has(id) && !deleting.has(id)) await readProjectManifest(id);
-      });
+    if (op === "saveGroup" && args.length === 1) {
+      const group: unknown = args[0];
+      if (!isPlainObject(group) || !isScopeIdentifier(group.id, 256) || !isScopeIdentifier(group.title, 256) ||
+          Object.keys(group).some(k => !["id", "title", "pinned", "collapsed"].includes(k)) ||
+          [group.pinned, group.collapsed].some(v => v !== undefined && typeof v !== "boolean"))
+        throw Error("invalid_workspace_request");
+      return workspace.saveGroup({ id: group.id, title: group.title.trim(),
+        pinned: group.pinned === true, collapsed: group.collapsed === true });
     }
-    return workspace.rebuildWorkspace();
+    const legacy: unknown = args[0];
+    if (op !== "listWorkspace" || args.length > 1 || legacy !== undefined &&
+        (!isPlainObject(legacy) || Object.entries(legacy).some(([key, value]) =>
+          !["workspace", "tasks"].includes(key) || typeof value !== "string" || value.length > 16 * 1024 * 1024)))
+      throw Error("invalid_workspace_request");
+    const cache = isPlainObject(legacy) ? {
+      getItem: (key: string) => String(legacy[key === "music-workspace" ? "workspace" : "tasks"] ?? ""),
+      setItem() {},
+    } : undefined;
+    return workspace.rebuildWorkspace(cache, (id, task, groupId) =>
+      enqueue(id, () => readProjectManifest(id, task, groupId)));
   });
 
   function requireSettledSession(id: string) {
@@ -2227,7 +2248,48 @@ export function installProjects(
     if (closing) throw Error("窗口已关闭");
     if (op === "refineStates") return Object.fromEntries(results);
     if (deleting.has(id) || settling.has(id) || deleted.has(id)) throw Error("会话已关闭");
+    const resident = sessions.get(id);
+    if (op === "syncState" && scope === undefined && !args.length && resident)
+      return resident.task.getSyncState();
 
+    if (op === "initWorkspaceProject") {
+      const [groupId, title] = args;
+      if (args.length !== 2 || !isScopeIdentifier(groupId, 256) ||
+          title !== undefined && !isScopeIdentifier(title, 256)) throw Error("invalid_workspace_request");
+      return enqueue(id, async () => {
+        await mkdir(await folders.directory(id), { recursive: true, mode: 0o700 });
+        return editWorkspaceProject(id, async store => {
+          const manifest = await store.migrateProject(id, undefined, groupId);
+          if (!title || manifest.project.title === title) return manifest;
+          return store.updateProject(id, { title, customTitle: true });
+        });
+      });
+    }
+    if (op === "updateWorkspaceProject") {
+      const [patch] = args;
+      if (args.length !== 1 || !isPlainObject(patch) || Object.entries(patch).some(([key, value]) => {
+        if (["archived", "pinned", "customTitle"].includes(key)) return typeof value !== "boolean";
+        if (["title", "groupId"].includes(key)) return !isScopeIdentifier(value, 256);
+        return key !== "projectName" || value !== null && !isScopeIdentifier(value, 256);
+      })) throw Error("invalid_workspace_request");
+      return enqueue(id, () => editWorkspaceProject(id, store => store.updateProject(id, patch)));
+    }
+    if (op === "saveThreadDraft") {
+      const [threadId, state] = args;
+      if (args.length !== 2 || !isThreadId(threadId) || !isPlainObject(state) ||
+          typeof state.draft !== "string" || !Array.isArray(state.messages) ||
+          !state.messages.every(m => typeof m === "string") || !Array.isArray(state.queue) ||
+          !state.queue.every(item => isPlainObject(item) && typeof item.text === "string"))
+        throw Error("invalid_thread_request");
+      const { lastAckedEditSeq, compaction, sealedRecovery, ...draft } = state;
+      await enqueue(id, () => editWorkspaceProject(id, store => store.saveThreadDraft(id, threadId, draft as ThreadDraftState)));
+      return;
+    }
+    if (op === "accessThread") {
+      const [threadId] = args;
+      if (args.length !== 1 || !isThreadId(threadId)) throw Error("invalid_thread_request");
+      return enqueue(id, () => editWorkspaceProject(id, store => store.accessThread(id, threadId)));
+    }
     if (op === "deleteProject") {
       const request: unknown = args[0];
       if (args.length !== 1 || !isPlainObject(request) || request.projectId !== id || request.confirmDeleteProject !== true ||

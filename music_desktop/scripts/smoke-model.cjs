@@ -25,8 +25,7 @@ app.once("browser-window-created", (_, win) =>
       [...panel.querySelectorAll("button")].find(b=>b.textContent.trim()==="导入 ww").click();
       await wait(()=> one(".model-trigger").textContent.includes("ww · gpt-6.2-sol") && !panel.querySelector("fieldset").disabled);
       panel.querySelector('[aria-label="关闭模型设置"]').click();
-      const workspace = JSON.parse(localStorage.getItem("music-workspace"));
-      const task = workspace.active || workspace.tasks[0].id;
+      const task = await wait(() => one("main[data-project-id]")?.dataset.projectId);
       const name = "GuiTrack-" + crypto.randomUUID().slice(0,8);
       await window.desktop.add(task,name,"gm.piano");
       const input = one("textarea");

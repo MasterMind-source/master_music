@@ -30,7 +30,8 @@ function configure(app) {
   ipcMain.handle = (channel, handler) => {
     if (channel !== "desktop-project") return handle(channel, handler);
     ipcMain.handle = handle;
-    handle(channel, async (event, id, op, ...args) => {
+    handle(channel, async (event, address, op, ...args) => {
+      const id = typeof address === "string" ? address : address.projectId;
       if (!task) {
         assert.match(id, /^[0-9a-f-]{36}$/i);
         task = id;
@@ -48,7 +49,7 @@ function configure(app) {
         writeFileSync(path.join(root, ref, "project.mproj.json"), JSON.stringify(project), { flag: "wx" });
       }
       assert.equal(id, task, "manual suite must stay in a single task");
-      const result = await handler(event, id, op, ...args);
+      const result = await handler(event, address, op, ...args);
       // Keep even the closed settings dialog free of loopback addresses.
       const example = "https://api.example.invalid/v1";
       if (op === "providerList") {
@@ -285,7 +286,7 @@ async function capture({ app, win, js, resizeWindow }) {
   await shot("04-model-test", `${query(effort)}?.value === 'high' &&
     !!document.querySelector('${providerPage} .test-provider:enabled')`);
 
-  const id = await js("JSON.parse(localStorage.getItem('music-workspace')).tasks[0].id");
+  const id = await js("document.querySelector('main[data-project-id]')?.dataset.projectId");
   const call = code => js(`(async () => {const d = window.desktop, id = ${JSON.stringify(id)}; ${code}})()`);
   const summary = () => call("return d.summary(id)");
   assert.equal((await summary()).tracks.length, 8);
@@ -373,7 +374,7 @@ async function capture({ app, win, js, resizeWindow }) {
     await wait(`!document.querySelector('${blueprint}') && document.querySelectorAll('${pills} button').length === ${Object.keys(draft).length}`);
     assert.deepEqual(await js(`Array.from(document.querySelectorAll('${pills} button'), button => button.title)`),
       Object.entries(draft).map(([key, value]) => `${blueprintFields[key]}：${value}`));
-    assert.deepEqual(await js("JSON.parse(localStorage.getItem('music-workspace')).tasks[0].blueprint"), draft);
+    assert.deepEqual(await js("(async()=> (await window.desktop.listThreads(document.querySelector('main').dataset.projectId)).find(t => t.threadId === document.querySelector('main').dataset.threadId).state.blueprint)()"), draft);
     await select("[aria-label=创作蓝图]");
     await click("清空");
     await click("完成");

@@ -1329,7 +1329,7 @@ test("live model distinguishes mix advice, an edit and an ambiguous target", {
       const before = await s.summary();
       const reply = await s.chat(prompt, config, () => {}, undefined, undefined, { signal: AbortSignal.timeout(90000) });
       const after = await s.summary();
-      const history = JSON.parse(await readFile(path.join(root, "desktop-chat.json"), "utf8"));
+      const history = await s.readThreadHistory();
       const calls = history.messages.flatMap(m => m.role === "assistant" && Array.isArray(m.content)
         ? m.content.filter(c => c.type === "toolCall") : []);
       const writes = calls.filter(c => !isReadOnlyMusicTool(c.name, c.arguments));

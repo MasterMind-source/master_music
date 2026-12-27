@@ -84,6 +84,7 @@ export type TurnActivity = {
 };
 export type RunEvent = {
   sequence: number; timestamp: number; stage: string; status: string; duration_ms?: number;
+  threadId?: string;
   project_revision_before?: number; project_revision_after?: number;
   engine_revision_before?: number; engine_revision_after?: number;
 };

@@ -1549,18 +1549,22 @@ test("turn-start summary errors fall back locally before the first tool call", a
 
 test("offline compact keeps manual edits, while committed watermark reconciliation survives restart", async (t) => {
   let session;
-  const root = await temp(t, () => session?.close());
+  const base = await temp(t, () => session?.close());
+  const root = path.join(base, randomUUID());
+  await mkdir(root);
   await save(root, "desktop-chat.json", historyTurns(5));
   const { openTask } = await runtime();
   session = await openTask(root, resources, process.execPath);
   const added = await session.add("待同步", "gm.piano");
   await session.appendNote(added.addedTrack, 60, 0, 1, 90, added.revision);
+  const threadId = session.getSyncState().threadId;
+  const historyPath = path.join(root, "threads", threadId);
   const pending = await load(root, "pending-manual-edits.json");
   assert.equal(pending.edits.length, 2);
-  assert.equal(pending.lastIssuedSeq, 2);
+  assert.equal(pending.headSeq, 2);
   assert.match(await session.command("/compact"), /已压缩/);
   assert.deepEqual(
-    (await load(root)).messages
+    (await load(historyPath)).messages
       .filter((msg) => msg.role === "user")
       .map((msg) => msg.content),
     ["历史意图 2", "历史意图 3", "历史意图 4"],
@@ -1584,13 +1588,12 @@ test("offline compact keeps manual edits, while committed watermark reconciliati
     JSON.parse(wireText(snapshot).split("\n")[1]).manualEdits,
     pending.edits,
   );
-  const history = await load(root);
+  const history = await load(historyPath);
   assert.equal(history.lastCommittedTurnId, turnId);
   assert.equal(history.lastAckedEditSeq, 2);
   assert.deepEqual(await load(root, "pending-manual-edits.json"), {
-    lastIssuedSeq: 2,
-    lastAckedSeq: 2,
-    edits: [],
+    version: 1, headSeq: 2, floorSeq: 0, baselineGeneration: 0,
+    edits: pending.edits, watermarks: { [threadId]: { ackedSeq: 2, baselineGeneration: 0 } },
   });
   await session.close();
   // Crash between the history rename and the pending-edit acknowledgement.
@@ -1598,9 +1601,9 @@ test("offline compact keeps manual edits, while committed watermark reconciliati
   session = await openTask(root, resources, process.execPath);
   assert.deepEqual(session.getSyncState().pendingManualEdits, []);
   assert.equal(session.getSyncState().lastTurnOutcome.text, "已接收");
-  assert.equal((await load(root, "pending-manual-edits.json")).lastAckedSeq, 2);
+  assert.equal((await load(root, "pending-manual-edits.json")).watermarks[threadId].ackedSeq, 2);
   await session.addAudio("新编辑");
-  assert.equal((await load(root, "pending-manual-edits.json")).edits[0].seq, 3);
+  assert.equal((await load(root, "pending-manual-edits.json")).edits.at(-1).seq, 3);
 });
 
 test("cancelling an active turn fences new tools and commits an in-flight write result once", async (t) => {
@@ -1984,7 +1987,7 @@ test("DAW locks persist and guard model edits while live blueprint invariants re
   assert.equal((await session.summary()).tracks[0].note_count, 1);
 });
 
-test("staged fork migrates edit watermarks, memory and audio sources with fresh identity", async (t) => {
+test("staged fork resets edit watermarks and migrates memory and audio sources with fresh identity", async (t) => {
   const root = await temp(t);
   const { migrateForkContext } = await runtime();
   const { MusicInvariantsMemory } = await memoryModule();
@@ -2080,7 +2083,10 @@ test("staged fork migrates edit watermarks, memory and audio sources with fresh 
     "mode",
   ])
     assert.deepEqual(fork[field], memory.snapshot()[field]);
-  assert.deepEqual(await load(staging, "pending-manual-edits.json"), pending);
+  assert.deepEqual(await load(staging, "pending-manual-edits.json"), {
+    version: 1, headSeq: 0, floorSeq: 0, baselineGeneration: 0, edits: [], watermarks: {},
+  });
+  assert.deepEqual(await load(source, "pending-manual-edits.json"), pending);
   const forkReadings = await load(staging, "audio_readings.json");
   assert.equal(forkReadings.task_id, taskId);
   assert.equal(forkReadings.readings.length, 2);

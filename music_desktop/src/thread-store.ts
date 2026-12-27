@@ -1,13 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, rmdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { writeJsonAtomic } from "./atomic-json.ts";
 import { isProjectId, type projectFolders } from "./project-folders.ts";
 import type { Group, Project, Thread, ThreadManifest, ThreadWorkspace } from "./desktop-types";
 import type { ThreadChatPaths } from "./sync-types";
 import {
   byLastAccess, cacheWorkspace, defaultGroup, readWorkspaceCache, recoveredQueue, splitLegacyTask,
-  type SavedTask, type ThreadState, type WorkspaceCache,
+  type SavedTask, type ThreadDraftState, type ThreadState, type WorkspaceCache,
 } from "./workspace-task.ts";
 
 const journal = ".pending-project-group.json";
@@ -47,10 +48,15 @@ async function json(file: string) {
 }
 
 async function locked<T>(lock: string, run: () => Promise<T>) {
-  try { await mkdir(lock, { mode: 0o700 }); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw Error("thread_store_busy");
-    throw error;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await mkdir(lock, { mode: 0o700 });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (attempt === 4) throw Error("thread_store_busy");
+      await delay(10 * (attempt + 1));
+    }
   }
   try { return await run(); }
   finally { await rmdir(lock); }
@@ -308,7 +314,15 @@ export function createThreadStore(folders: ProjectFolders, exclusive: Exclusive,
     });
   }
 
-  async function rebuildWorkspace(cache?: WorkspaceCache): Promise<ThreadWorkspace> {
+  async function saveGroup(group: Group) {
+    return locked(folders.groupsFile + ".lock", async () => {
+      const current = await groups() ?? [defaultGroup];
+      return saveGroups(current.some(g => g.id === group.id)
+        ? current.map(g => g.id === group.id ? group : g) : [...current, group]);
+    });
+  }
+
+  async function rebuildWorkspace(cache?: WorkspaceCache, migrate = migrateProject): Promise<ThreadWorkspace> {
     const cached = readWorkspaceCache(cache);
     await mkdir(dirname(folders.groupsFile), { recursive: true, mode: 0o700 });
     return locked(folders.groupsFile + ".lock", async () => {
@@ -328,7 +342,7 @@ export function createThreadStore(folders: ProjectFolders, exclusive: Exclusive,
       for (const id of [...ids].sort()) {
         const location = discovered.get(id);
         const stored = location && await read(location.root);
-        const m = stored ?? await migrateProject(id, legacy.get(id), location?.folderId);
+        const m = stored ?? await migrate(id, legacy.get(id), location?.folderId);
         if (!index.has(m.project.groupId)) {
           if (!catalog) index.set(m.project.groupId, { id: m.project.groupId, title: location?.title || "未命名分组" });
           else m.project.groupId = defaultGroup.id;
@@ -349,7 +363,7 @@ export function createThreadStore(folders: ProjectFolders, exclusive: Exclusive,
   }
 
   return {
-    migrateProject, readManifest, rebuildWorkspace, deleteGroup, deleteProject,
+    migrateProject, readManifest, rebuildWorkspace, saveGroup, deleteGroup, deleteProject,
     async listThreads(id: string) { return byLastAccess((await readManifest(id)).threads); },
     createThread(id: string, title = "新对话") {
       return change(id, (m, time) => {
@@ -359,11 +373,22 @@ export function createThreadStore(folders: ProjectFolders, exclusive: Exclusive,
         m.activeThreadId = thread.threadId;
       });
     },
-    switchThread(id: string, threadId: string, activate = true) {
+    async switchThread(id: string, threadId: string, activate = true) {
+      if (!activate) {
+        const manifest = await readManifest(id);
+        if (find(manifest, threadId).status !== "active") throw Error("thread_archived");
+        return manifest;
+      }
       return change(id, (m, time) => {
         const thread = find(m, threadId);
         if (thread.status !== "active") throw Error("thread_archived");
-        if (activate) m.activeThreadId = threadId;
+        m.activeThreadId = threadId;
+        thread.lastAccessedAt = time;
+      });
+    },
+    accessThread(id: string, threadId: string) {
+      return change(id, (m, time) => {
+        const thread = find(m, threadId);
         thread.lastAccessedAt = time;
       });
     },
@@ -378,6 +403,14 @@ export function createThreadStore(folders: ProjectFolders, exclusive: Exclusive,
       return change(id, (m, time) => {
         const thread = find(m, threadId);
         thread.state = { ...thread.state, ...patch };
+        thread.updatedAt = time;
+      });
+    },
+    saveThreadDraft(id: string, threadId: string, draft: ThreadDraftState) {
+      return change(id, (m, time) => {
+        const thread = find(m, threadId);
+        const { lastAckedEditSeq, compaction, sealedRecovery } = thread.state;
+        thread.state = { ...draft, lastAckedEditSeq, compaction, sealedRecovery };
         thread.updatedAt = time;
       });
     },

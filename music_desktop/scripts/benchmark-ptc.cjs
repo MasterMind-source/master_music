@@ -261,11 +261,12 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory, esti
     }
     if (kind.endsWith("Retry")) {
       const pre = await session.summary();
+      const { threadId } = session.getSyncState();
       await session.close();
       const failed = kind === "readRetry";
       const messages = history(cases[kind], pre, failed);
       await fs.writeFile(
-        path.join(root, "desktop-chat.json"),
+        path.join(root, ...(threadId ? ["threads", threadId] : []), "desktop-chat.json"),
         JSON.stringify({
           ...emptyHistory(),
           messages,

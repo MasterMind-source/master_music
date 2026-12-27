@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { RunEvent, SyncState, TurnActivity } from "./sync-types";
+import type { RecoveryConfirmation, RecoverySource, RecoveryVerification } from "./desktop-types";
 
 const stages: Record<string, string> = {
   turn: "对话", request_sent: "发出请求", headers: "收到响应头", first_event: "首个事件", streaming: "接收回复",
@@ -63,7 +64,45 @@ export function ExportDiagnostics({ id }: { id: string }) {
   </div>;
 }
 
-export function RunPanel({ id, sync }: { id: string; sync?: SyncState }) {
+export function RecoveryCard({ id, source, revision, sealed, disabled, onContinue }: {
+  id: string; source: RecoverySource; revision?: number; sealed?: boolean; disabled: boolean;
+  onContinue: (confirmation: RecoveryConfirmation) => Promise<void>;
+}) {
+  const [verification, setVerification] = useState<{ result: RecoveryVerification; revision?: number }>();
+  const [busy, setBusy] = useState(false);
+  const [issue, setIssue] = useState("");
+  const verified = verification?.revision === revision ? verification?.result : undefined;
+  async function recover(confirmation?: RecoveryVerification) {
+    if (busy || disabled || sealed) return;
+    setBusy(true);
+    setIssue("");
+    try {
+      if (confirmation) await onContinue({ ...source, ...confirmation });
+      else setVerification({ result: await window.desktop.verifyRecoveryDisk(id, source), revision });
+    } catch (error) {
+      setVerification(undefined);
+      const message = String(error);
+      setIssue(message.includes("recovery_export_pending") ? "暂缓续作。仍有未确认的导出。" :
+        message.includes("recovery_write_unknown") ? "暂缓续作。仍有写入结果无法确认。" :
+        message.includes("pending_project_work") ? "请先结算当前工作，再核对磁盘。" :
+        message.includes("recovery_sealed") ? "原对话的续作权已封存。" : "核对未通过。请重新打开工程并核对原对话。");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <fieldset className="chat-failure recovery-card">
+    <legend>核盘续作</legend>
+    {sealed ? <p role="status">原对话的续作权已封存。</p> : <>
+      <p role="status">{issue || (verified ? `已核对磁盘上的引擎修订 e${verified.engineRevision}。` : "核对保存状态后，可在新对话继续未完成的部分。")}</p>
+      <button type="button" className="continue-chat" disabled={disabled || busy}
+        onClick={() => void recover(verified)}>
+        {busy ? "正在核对…" : verified ? "在新对话继续" : "核对磁盘"}
+      </button>
+    </>}
+  </fieldset>;
+}
+
+export function RunPanel({ id, threadId, sync }: { id: string; threadId: string; sync?: SyncState }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -74,7 +113,10 @@ export function RunPanel({ id, sync }: { id: string; sync?: SyncState }) {
   async function refresh() {
     setLoading(true);
     setError(false);
-    try { setEvents(await window.desktop.timeline(id)); }
+    try {
+      const events = await window.desktop.timeline(id);
+      setEvents(events.filter(event => !event.threadId || event.threadId === threadId));
+    }
     catch { setError(true); }
     finally { setLoading(false); }
   }

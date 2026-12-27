@@ -9,7 +9,7 @@ process.env.DESKTOP_TEST_SCENARIO = "offline-example";
 module.exports = async function example({ js, wait, click, resizeWindow, dir }) {
   assert.equal(await js("desktop.showOfflineExample"), true);
   const profile = app.getPath("userData");
-  const active = "JSON.parse(localStorage.getItem('music-workspace')).active";
+  const active = "document.querySelector('main[data-project-id]')?.dataset.projectId";
   const stamp = () => [path.join(dir, "runtime"), path.join(dir, "../assets")].map(folder =>
     [folder, ...fs.readdirSync(folder).map(name => path.join(folder, name))].map(file => [file, fs.statSync(file).mtimeMs]));
   const before = stamp(), sessions = new Set();
@@ -61,7 +61,7 @@ module.exports = async function example({ js, wait, click, resizeWindow, dir }) 
       await wait("document.querySelector('textarea[aria-label=创作想法]')?.value.includes('共享混响')");
       await wait("!!document.querySelector('.mix-lock[aria-pressed=true]')");
       assert.equal((await js(`desktop.summary('${id}')`)).revision, initial.revision);
-      assert.equal(await js(`JSON.parse(localStorage.getItem('music-workspace')).tasks.find(t=>t.id==='${id}').messages.length`), 0);
+      assert.equal(await js(`(async()=> (await window.desktop.listThreads('${id}'))[0].state.messages.length)()`), 0);
     }
   }
   assert.equal(sessions.size, 2);

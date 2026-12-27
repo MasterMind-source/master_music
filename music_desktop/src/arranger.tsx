@@ -2966,6 +2966,7 @@ export function Arranger({
   }
   useEffect(() => {
     const keys = (e: KeyboardEvent) => {
+      if (arrangerRef.current?.closest("[inert]")) return;
       const target =
         e.target instanceof Element ? e.target : document.activeElement;
       const vocalEditorFocused = target?.closest(".vocal-editor");

@@ -6,6 +6,7 @@ const { connect } = require("node:net");
 const { tmpdir } = require("node:os");
 const { mkdtemp, rm, readFile, writeFile } = require("node:fs/promises");
 const path = require("node:path");
+const { randomUUID } = require("node:crypto");
 const { modelConnection } = require("../dist/model-connection");
 const { AttachmentGrants, NativeAudio, nativeAudioFFmpeg } = require("../dist/native-audio");
 const { buildDiagnosticBundle } = require("../src/diagnostics.ts");
@@ -77,14 +78,16 @@ test("Main routes worker chat, model probes, native audio and catalog CONNECT th
     errorCode: secret, ledger: { summaryId: url, config }, nested: { proxy: url } }));
   assert.equal((await models.testProvider("test")).ok, true);
   assert.equal((await audio.verifyAudioEndpoint(config, AbortSignal.timeout(8000), 0)).ok, true);
-  const task = await (await import("../build/runtime/session.mjs")).openTask(root, resources, process.execPath);
+  const project = path.join(root, randomUUID());
+  const task = await (await import("../build/runtime/session.mjs")).openTask(project, resources, process.execPath);
   try {
     assert.equal(await task.chat("本地测试", config, () => {}, undefined, undefined,
       { signal: AbortSignal.timeout(12000) }), "本地回环成功");
     await assert.rejects(task.installSound("library.timgm6mb", await models.downloadRoute()), /download_proxy_http_407/);
     assert.deepEqual(requests, Array(3).fill([true, false]));
     assert.deepEqual(targets, [...Array(3).fill([new URL(draft.baseUrl).host, true]), ["raw.githubusercontent.com:443", true]]);
-    safe(await readFile(path.join(root, "desktop-chat.json"), "utf8"));
+    const { threadId } = task.getSyncState();
+    safe(await readFile(path.join(project, "threads", threadId, "desktop-chat.json"), "utf8"));
   } finally { await task.close(); }
   await models.saveProvider({ id: "test", proxy: { mode: "direct" } });
   assert.equal((await models.current()).config.proxyUrl, undefined);
