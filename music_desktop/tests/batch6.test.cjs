@@ -409,42 +409,63 @@ test("late progress and commit callbacks cannot resurrect a cancelled lease", as
   assert.ok(!events.some((s) => s.group_id));
 });
 
+async function projectIpc(t) {
+  const Module = require("node:module");
+  const { pathToFileURL } = require("node:url");
+  const profile = await fs.mkdtemp(path.join(tmpdir(), "listen-ipc-"));
+  const ui = path.join(runtime, "index.html");
+  const handlers = new Map(), events = [];
+  const sender = {
+    mainFrame: { url: pathToFileURL(ui).href },
+    send(channel, id, state) { if (channel === "listen-refine") events.push({ id, state }); },
+  };
+  const win = { webContents: sender, isDestroyed: () => false };
+  const original = Module._load;
+  const modulePath = require.resolve("../dist/project-ipc");
+  const grant = {
+    issue: () => ({ granted: true, expiresAt: Date.now() + 10000 }),
+    has: () => true,
+    revoke() {},
+  };
+  let install;
+  try {
+    Module._load = function (id, ...args) {
+      if (id === "electron") return {
+        app: { getPath: () => profile },
+        protocol: { handle() {} },
+        ipcMain: { handle: (key, handler) => handlers.set(key, handler) },
+      };
+      return original.call(this, id, ...args);
+    };
+    delete require.cache[modulePath];
+    install = require(modulePath).installProjects;
+  } finally {
+    Module._load = original;
+  }
+  const close = install(() => win, ui, grant);
+  let closed = false;
+  const shutdown = async () => {
+    if (closed) return;
+    closed = true;
+    return close();
+  };
+  t.after(async () => {
+    await shutdown();
+    await fs.rm(profile, { recursive: true, force: true });
+  });
+  const trusted = { sender, senderFrame: sender.mainFrame };
+  const invoke = (channel, event, ...args) => handlers.get(channel)(event, ...args);
+  const call = (...args) => invoke("desktop-project", trusted, ...args);
+  const workspace = (...args) => invoke("desktop-workspace", trusted, ...args);
+  const record = (...args) => invoke("desktop-recording", trusted, ...args);
+  return { profile, events, shutdown, call, workspace, record, invoke, trusted };
+}
+
 test(
   "Desktop IPC: background lease survives four-session eviction, rejects late results after cancel/config/delete/shutdown",
   { timeout: 60000 },
   async (t) => {
-    const Module = require("node:module");
-    const { pathToFileURL } = require("node:url");
-    const profile = await fs.mkdtemp(path.join(tmpdir(), "listen-ipc-"));
-    const ui = path.join(runtime, "index.html");
-    const handlers = new Map(),
-      events = [];
-    const sender = {
-      mainFrame: { url: pathToFileURL(ui).href },
-      send(channel, id, state) {
-        if (channel === "listen-refine") events.push({ id, state });
-      },
-    };
-    const win = { webContents: sender, isDestroyed: () => false };
-    const original = Module._load;
-    let install;
-    try {
-      Module._load = function (id, ...args) {
-        if (id === "electron")
-          return {
-            app: { getPath: () => profile },
-            protocol: { handle() {} },
-            ipcMain: { handle: (k, h) => handlers.set(k, h) },
-          };
-        return original.call(this, id, ...args);
-      };
-      install = require("../dist/project-ipc").installProjects;
-    } finally {
-      Module._load = original;
-    }
-    const shutdown = install(() => win, ui);
-    const call = (id, op, ...args) =>
-      handlers.get("desktop-project")({ sender, senderFrame: sender.mainFrame }, id, op, ...args);
+    const { profile, events, shutdown, call } = await projectIpc(t);
     const wait = async (condition) => {
       for (let i = 0; i < 500; i++) {
         const value = await condition();
@@ -456,6 +477,7 @@ test(
     let pending = [],
       audioCount = 0,
       staged,
+      heldChat,
       mode;
     const server = createServer(async (req, res) => {
       const chunks = [];
@@ -463,6 +485,10 @@ test(
       const body = JSON.parse(Buffer.concat(chunks));
       if (body.stream) {
         const prompt = currentPrompt(body.messages);
+        if (prompt === "等待取消") {
+          heldChat = res;
+          return;
+        }
         if (prompt === "完成全曲编排") {
           if (body.messages.at(-1).role === "tool") return answer(res, "完成全曲。");
           return invokeTool(res, "call-full", "music_batch", {
@@ -479,7 +505,7 @@ test(
           });
         }
         if (body.messages.at(-1).role === "tool") {
-          if (mode === "drift") staged = res;
+          if (mode === "held-refine") staged = res;
           else answer(res, "完成");
         } else {
           const second = prompt.includes('"round":2');
@@ -487,7 +513,7 @@ test(
           invokeTool(res, "call-gain", "music_mix", {
             action: "update",
             track_id: track,
-            ...(second ? { pan: 0.2 } : { volume_db: -12 }),
+            ...(second ? { pan: 0.2 } : { volume_db: mode === "mix-draft" ? -9 : -12 }),
           });
         }
         return;
@@ -504,12 +530,9 @@ test(
     });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
-    let closed = false;
-    t.after(async () => {
-      if (!closed) await shutdown();
+    t.after(() => {
       server.closeAllConnections();
       server.close();
-      await fs.rm(profile, { recursive: true, force: true });
     });
     let id = randomUUID(),
       track,
@@ -585,14 +608,20 @@ test(
     assert.equal((await done()).phase, "cancel");
     assert.deepEqual(await call(id, "summary"), originalSummary);
     assert.equal(await fs.readFile(memory, "utf8"), before);
-    mode = "drift";
+    const originalThread = (await call(id, "syncState")).threadId;
+    for (let n = 0; n < 4; n++) await call(id, "createThread", "对话 " + n);
+    assert.equal((await call(id, "listThreads")).length, 5);
+    await call(id, "switchThread", originalThread);
+    mode = "held-refine";
     await start();
     await wait(() => staged);
+    const gain = call(id, "gain", track, -6, options.revision);
     assert.equal(await fs.readFile(memory, "utf8"), before);
-    await call(id, "gain", track, -6, options.revision);
-    const edited = await fs.readFile(memory, "utf8");
+    await call(id, "cancelRefine", (await state()).run);
     answer(staged, "已完成");
-    assert.equal((await done()).phase, "abort");
+    assert.equal((await done()).phase, "cancel");
+    await gain;
+    const edited = await fs.readFile(memory, "utf8");
     const manual = await call(id, "summary");
     assert.equal(manual.tracks[0].mix.volume_db, -6);
     assert.equal(await fs.readFile(memory, "utf8"), edited);
@@ -625,6 +654,21 @@ test(
     const updated = await call(id, "summary");
     options.revision = updated.revision;
     options.bounds = refineBounds(listenDuration(updated), 1);
+    const address = { projectId: id, threadId: originalThread };
+    const running = call(address, "chat", "等待取消", "concise", randomUUID());
+    await wait(() => heldChat);
+    await assert.rejects(call(id, "forkProject"), /pending_project_work/);
+    await assert.rejects(call(id, "archiveThread", originalThread), /pending_project_work/);
+    await call(address, "cancelChat");
+    answer(heldChat, "");
+    assert.deepEqual(await running, { paused: true });
+
+    mode = "mix-draft";
+    const mixDraft = await call(id, "optimizeMix", undefined, "调整电平", updated.revision);
+    assert.ok((await call(id, "syncState")).pendingMix);
+    await assert.rejects(call(id, "forkProject"), /pending_project_work/);
+    await assert.rejects(call(id, "deleteThread", originalThread), /pending_project_work/);
+    await call(id, "discardMix", mixDraft);
     mode = "hold";
     await start();
     await wait(() => pending.length === 1);
@@ -636,7 +680,11 @@ test(
     await verify();
     await start();
     await wait(() => pending.length === 1);
-    await call(id, "deleteThread");
+    const [thread] = await call(id, "listThreads");
+    await assert.rejects(call(id, "forkProject"), /pending_project_work/);
+    await assert.rejects(call(id, "deleteThread", thread.threadId), /pending_project_work/);
+    await assert.rejects(call(id, "deleteProject"), /project_confirmation_required/);
+    await call(id, "deleteProject", { projectId: id, confirmDeleteProject: true });
     pending.shift()();
     assert.equal(await state(), undefined);
     assert.equal(existsSync(path.dirname(memory)), false);
@@ -646,7 +694,6 @@ test(
     await wait(() => pending.length === 1);
     const length = events.length;
     await shutdown();
-    closed = true;
     pending.shift()();
     assert.equal(events.length, length);
     const ledger = path.join(profile, ".run-ledger");
@@ -664,3 +711,147 @@ test(
     assert.ok(records.some((r) => r.stage === "abort"));
   },
 );
+
+test("Desktop IPC: disk-authoritative threads, isolated deletion and a settled media fork", { timeout: 60000 }, async t => {
+  const { profile, call, workspace, record, invoke, trusted } = await projectIpc(t);
+  const { monoWaveHeader } = require("../dist/native-audio");
+  const id = randomUUID();
+  const root = path.join(profile, "tasks", id);
+  const manifestFile = path.join(root, "threads", "manifest.json");
+  const read = async file => JSON.parse(await fs.readFile(file, "utf8"));
+  const save = (file, data) => fs.writeFile(file, JSON.stringify(data));
+  const absent = async file => assert.rejects(fs.lstat(file), { code: "ENOENT" });
+  const legacyReceipt = path.join(root, "desktop-chat-pending.json");
+  const legacyHistory = path.join(root, "desktop-chat.json");
+  const turn = randomUUID();
+  const outcome = { status: "completed", text: "已保留", writeState: "confirmed",
+    writeReceipts: [{ binding: { task_id: id, session_generation: "source-generation" }, status: "confirmed" }] };
+  const history = {
+    schemaVersion: 2, lastAckedEditSeq: 3, manualEditCursor: { ackedSeq: 3, baselineGeneration: 0 },
+    messages: [{ role: "user", content: "已结算请求", turnId: turn }, { role: "assistant", content: [{ type: "text", text: "已保留" }] }],
+    lastCommittedTurnId: turn, lastTurnOutcome: outcome, turnOutcomes: { [turn]: outcome },
+    turnSnapshots: { [turn]: { revision: 1, session_id: "source-session", tracks: [] } },
+    ptcRecovery: { request: "恢复权", writes: ["source-write"] },
+    sealedRecovery: { turnId: turn, sealedAt: 1, successorThreadId: "old-thread" },
+    reconciledTurnId: turn,
+  };
+  await fs.mkdir(root, { recursive: true });
+  await save(legacyHistory, history);
+  await save(path.join(root, "pending-manual-edits.json"), {
+    version: 1, headSeq: 3, floorSeq: 3, baselineGeneration: 0, edits: [], watermarks: {},
+  });
+  await fs.writeFile(legacyReceipt, "{unreadable");
+  await assert.rejects(call(id, "forkProject"), /pending_project_work/);
+  await absent(manifestFile);
+  await fs.rm(legacyReceipt);
+
+  const group = { id: "arrangements", title: "编曲" };
+  const discovered = await workspace("listWorkspace");
+  assert.equal(discovered.projects[0].project.id, id);
+  const firstId = discovered.projects[0].activeThreadId;
+  const firstHistory = path.join(root, "threads", firstId, "desktop-chat.json");
+  const groupsFile = path.join(profile, "workspace-groups.json");
+  await save(groupsFile, { version: 1, groups: [...discovered.groups, group] });
+  const manifest = await read(manifestFile);
+  manifest.project.groupId = group.id;
+  Object.assign(manifest.threads[0].state, {
+    queue: [{ text: "队列", key: "queued" }], draft: "草稿",
+    sealedRecovery: history.sealedRecovery, inFlightBlueprint: { key: "draft" },
+  });
+  await save(manifestFile, manifest);
+  const diskBefore = await fs.readFile(manifestFile, "utf8");
+  const chatBefore = await fs.readFile(firstHistory, "utf8");
+  const untrusted = { ...trusted, senderFrame: { url: trusted.senderFrame.url } };
+  await assert.rejects(invoke("desktop-workspace", untrusted, "deleteGroup", group.id), /invalid_workspace_request/);
+  await assert.rejects(invoke("desktop-project", untrusted, id, "deleteThread", firstId), /无效任务/);
+  await assert.rejects(invoke("desktop-project", untrusted, id, "deleteProject",
+    { projectId: id, confirmDeleteProject: true }), /无效任务/);
+  assert.deepEqual(await workspace("deleteGroup", group.id), discovered.groups);
+  assert.equal(await fs.readFile(manifestFile, "utf8"), diskBefore);
+  assert.equal(await fs.readFile(firstHistory, "utf8"), chatBefore);
+  assert.equal((await workspace("listWorkspace")).projects[0].project.groupId, discovered.groups[0].id);
+
+  const source = await call(id, "summary");
+  const sourceAudio = path.join(profile, "source.wav");
+  const pcm = Buffer.alloc(4800);
+  pcm.writeInt16LE(1000, 0);
+  await fs.writeFile(sourceAudio, Buffer.concat([monoWaveHeader(24000, pcm.length / 2), pcm]));
+  await call(id, "dropAudioSample", null, 0, source.revision, [sourceAudio]);
+  const second = await call(id, "createThread", "编曲记录");
+  const secondId = second.activeThreadId;
+  assert.equal(second.threads.length, 2);
+  assert.equal(second.projectSnapshot.tracks.length, 1);
+  assert.equal((await call({ projectId: id, threadId: firstId }, "syncState")).lastTurnOutcome.text, "已保留");
+  assert.equal((await call(id, "syncState")).threadId, secondId);
+  assert.equal((await call(id, "renameThread", secondId, "改名")).threads.find(t => t.threadId === secondId).title, "改名");
+  assert.equal((await call(id, "archiveThread", secondId)).activeThreadId, firstId);
+  assert.equal((await call(id, "restoreThread", secondId)).threads.find(t => t.threadId === secondId).status, "active");
+  await call(id, "switchThread", secondId);
+
+  await record(id, "requestMicGrant");
+  const capture = await record(id, "beginCapture", { sampleRate: 24000, channels: 1 });
+  await assert.rejects(call(id, "forkProject"), /pending_project_work/);
+  await assert.rejects(call(id, "deleteThread", firstId), /pending_project_work/);
+  await record(id, "cancelCapture", capture.sessionId);
+
+  const receipt = path.join(root, "threads", firstId, "desktop-chat-pending.json");
+  const journal = path.join(root, ".pending-project-group.json");
+  for (const file of [receipt, journal]) {
+    await fs.writeFile(file, "{unreadable");
+    await assert.rejects(call(id, "forkProject"), /pending_project_work/);
+    await assert.rejects(call(id, "deleteThread", secondId), /pending_project_work/);
+    assert.equal(await fs.readFile(file, "utf8"), "{unreadable");
+    await fs.rm(file);
+  }
+  assert.deepEqual(await fs.readdir(path.dirname(root)), [id]);
+
+  const { id: forkId } = await call(id, "forkProject");
+  const forkRoot = path.join(profile, "tasks", forkId);
+  const forkManifest = await read(path.join(forkRoot, "threads", "manifest.json"));
+  const forkThread = forkManifest.threads.find(t => t.title === manifest.threads[0].title);
+  assert.equal(forkManifest.project.id, forkId);
+  assert.equal(forkManifest.defaultThreadId, forkThread.threadId);
+  assert.equal(forkManifest.threads.find(t => t.threadId === forkManifest.activeThreadId).title, "改名");
+  assert.ok(forkManifest.threads.every(t => ![firstId, secondId].includes(t.threadId) &&
+    !t.state.queue.length && !t.state.draft && t.state.lastAckedEditSeq === 0 && !t.state.sealedRecovery &&
+    !t.state.inFlightBlueprint));
+  const inherited = await read(path.join(forkRoot, "threads", forkThread.threadId, "desktop-chat.json"));
+  assert.deepEqual(inherited.messages, history.messages);
+  assert.equal(inherited.lastTurnOutcome.text, outcome.text);
+  assert.equal(inherited.turnOutcomes[turn].writeState, "confirmed");
+  assert.deepEqual(inherited.turnSnapshots[turn], { revision: 1, tracks: [] });
+  assert.equal(inherited.lastAckedEditSeq, 0);
+  for (const field of ["manualEditCursor", "ptcRecovery", "sealedRecovery", "reconciledTurnId"])
+    assert.equal(inherited[field], undefined);
+  assert.equal(inherited.lastTurnOutcome.writeReceipts, undefined);
+  assert.deepEqual(await read(path.join(forkRoot, "pending-manual-edits.json")), {
+    version: 1, headSeq: 0, floorSeq: 0, baselineGeneration: 0, edits: [], watermarks: {},
+  });
+  for (const name of ["desktop-chat.json", "desktop-chat-pending.json", ".pending-project-group.json", ".vocal-capture"])
+    await absent(path.join(forkRoot, name));
+  assert.equal((await read(firstHistory)).ptcRecovery.request, "恢复权");
+  const copied = await read(path.join(forkRoot, "projects", "forked", "project.mproj.json"));
+  const region = copied.tracks[0].audio_regions[0];
+  assert.equal(path.dirname(region.source_path), path.join(forkRoot, "projects", "forked"));
+  assert.ok((await fs.stat(region.source_path)).size > 44);
+  assert.equal((await read(path.join(forkRoot, "workbench_state.json"))).active_project_ref, "projects/forked");
+  assert.equal((await read(path.join(forkRoot, "music_invariants.json"))).session_id, undefined);
+  assert.equal((await call(forkId, "summary")).tracks.length, 1);
+  await assert.rejects(record(forkId, "beginCapture", { sampleRate: 24000, channels: 1 }), /mic_grant_required/);
+
+  await assert.rejects(call(id, "deleteThread"), /invalid_thread_request/);
+  await assert.rejects(call(id, "deleteProject", { projectId: forkId, confirmDeleteProject: true }), /project_confirmation_required/);
+  await call(id, "deleteThread", firstId); // the source lease was released, so disk-only retirement can acquire it
+  await absent(path.dirname(firstHistory));
+  const replacement = await call(id, "deleteThread", secondId);
+  assert.equal(replacement.threads.length, 1);
+  assert.equal(replacement.defaultThreadId, replacement.activeThreadId);
+  assert.deepEqual(replacement.threads[0].state, { draft: "", messages: [], queue: [], lastAckedEditSeq: 0 });
+  const archivedLast = await call(id, "archiveThread", replacement.activeThreadId);
+  assert.notEqual(archivedLast.activeThreadId, replacement.activeThreadId);
+  assert.deepEqual(archivedLast.threads.find(t => t.threadId === archivedLast.activeThreadId).state.messages, []);
+  assert.equal((await call(id, "summary")).tracks.length, 1);
+  await call(id, "deleteProject", { projectId: id, confirmDeleteProject: true });
+  await absent(root);
+  assert.deepEqual((await workspace("listWorkspace")).projects.map(m => m.project.id), [forkId]);
+});

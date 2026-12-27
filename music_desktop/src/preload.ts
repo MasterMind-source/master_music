@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { Desktop, DesktopRecordingApi, Theme, AudioPreset, ScoreGrid, ExportFormat, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
+import type { ProjectAddress, Desktop, DesktopRecordingApi, Theme, AudioPreset, ScoreGrid, ExportFormat, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
 import type { AudioEnvelopeEdit, AudioWaveformWindowRequest, SampleImportOptions } from "./desktop-types";
 import type { LearnNoiseProfileRequest, LearnNoiseProfileResult } from "./desktop-types";
 import type { VocalBundleExportRequest } from "./desktop-types";
@@ -75,7 +75,7 @@ const nativeAudio: Pick<Desktop, "audioCapabilityStatus" | "verifyAudioEndpoint"
   cancelListeningNote: (id, turnId) => ipcRenderer.invoke("desktop-project", id, "cancelListeningNote", turnId),
 };
 
-async function invokeEdit(id: string, op: string, ...args: unknown[]) {
+async function invokeEdit(id: ProjectAddress, op: string, ...args: unknown[]) {
   const value = await ipcRenderer.invoke("desktop-project", id, op, ...args);
   if (value?.error_code === "locked_scope" || value?.error_code === "locked_scope_violation")
     throw Object.assign(Error(value.error_code), { code: value.error_code, details: value.details });
@@ -158,11 +158,11 @@ const desktop: Desktop = {
         provider,
       ),
   },
-  reopen: (id: string) => ipcRenderer.invoke("desktop-project", id, "reopen"),
+  reopen: (id: ProjectAddress) => ipcRenderer.invoke("desktop-project", id, "reopen"),
   timeline: (id: string) => ipcRenderer.invoke("desktop-project", id, "timeline"),
   exportDiagnostics: (id: string) => ipcRenderer.invoke("desktop-project", id, "exportDiagnostics"),
   diagnostics: (id: string) => ipcRenderer.invoke("desktop-project", id, "diagnostics"),
-  syncState: (id: string) =>
+  syncState: (id: ProjectAddress) =>
     ipcRenderer.invoke("desktop-project", id, "syncState"),
   lockScope: (id: string, input: LockScopeInput) =>
     ipcRenderer.invoke("desktop-project", id, "lockScope", input),
@@ -229,7 +229,7 @@ const desktop: Desktop = {
   discardBassPreview: (id: string, candidate: string) =>
     ipcRenderer.invoke("desktop-project", id, "discardBassPreview", candidate),
   edit: (
-    id: string,
+    id: ProjectAddress,
     track: string,
     action: string,
     payload: unknown[] | AudioEnvelopeEdit | VocalPatchInput,
@@ -263,11 +263,11 @@ const desktop: Desktop = {
     ipcRenderer.invoke("desktop-project", id, "vocalQuery", request),
   vocalDryPreview: (id: string, request: VocalDryPreviewRequest) =>
     ipcRenderer.invoke("desktop-project", id, "vocalDryPreview", request),
-  previewVocal: (id: string, request: VocalCandidatePreviewRequest) =>
+  previewVocal: (id: ProjectAddress, request: VocalCandidatePreviewRequest) =>
     ipcRenderer.invoke("desktop-project", id, "previewVocal", request),
-  applyVocalCandidate: (id: string, binding: VocalCandidateBinding) =>
+  applyVocalCandidate: (id: ProjectAddress, binding: VocalCandidateBinding) =>
     ipcRenderer.invoke("desktop-project", id, "applyVocalCandidate", binding),
-  discardVocalCandidate: (id: string, binding: VocalCandidateBinding) =>
+  discardVocalCandidate: (id: ProjectAddress, binding: VocalCandidateBinding) =>
     ipcRenderer.invoke("desktop-project", id, "discardVocalCandidate", binding),
   cancelVocalAnalysis: (id: string) => ipcRenderer.invoke("desktop-project", id, "cancelVocalAnalysis"),
   cancelVocalPreview: (id: string) => ipcRenderer.invoke("desktop-project", id, "cancelVocalPreview"),
@@ -329,21 +329,29 @@ const desktop: Desktop = {
       ? ipcRenderer.invoke("desktop-project", id, "importSample", track, beat, rev, localPaths, options)
       : Promise.reject(Error("请选择本地音频文件"));
   },
-  command: (id: string, text: string, readOnly?: boolean) =>
+  command: (id: ProjectAddress, text: string, readOnly?: boolean) =>
     ipcRenderer.invoke("desktop-project", id, "command", text, readOnly),
-  chat: (id: string, text: string, style?: ReplyStyleId, turnId?: string, selection?: EditorSelection, readOnly?: boolean, preferences?: TurnPreferences) =>
+  chat: (id: ProjectAddress, text: string, style?: ReplyStyleId, turnId?: string, selection?: EditorSelection, readOnly?: boolean, preferences?: TurnPreferences) =>
     ipcRenderer.invoke("desktop-project", id, "chat", text, style, turnId, selection, readOnly, preferences),
-  compactChat: (id: string, pick?: TurnPreferences["model"]) =>
+  compactChat: (id: ProjectAddress, pick?: TurnPreferences["model"]) =>
     ipcRenderer.invoke("desktop-project", id, "compactChat",pick),
-  retryChatSave: (id: string, turnId: string) => ipcRenderer.invoke("desktop-project", id, "retryChatSave", turnId),
-  resetChat: (id: string) =>
+  retryChatSave: (id: ProjectAddress, turnId: string) => ipcRenderer.invoke("desktop-project", id, "retryChatSave", turnId),
+  resetChat: (id: ProjectAddress) =>
     ipcRenderer.invoke("desktop-project", id, "resetChat"),
-  forkThread: (id: string) =>
-    ipcRenderer.invoke("desktop-project", id, "forkThread"),
-  deleteThread: (id: string) =>
-    ipcRenderer.invoke("desktop-project", id, "deleteThread"),
-  steerChat: (id: string, turnId: string, text: string, creationMode?: CreationMode) => ipcRenderer.invoke("desktop-project", id, "steerChat", turnId, text, creationMode),
-  cancelChat: (id: string, turnId?: string) =>
+  forkProject: id => ipcRenderer.invoke("desktop-project", id, "forkProject"),
+  forkThread: id => ipcRenderer.invoke("desktop-project", id, "forkProject"),
+  listWorkspace: () => ipcRenderer.invoke("desktop-workspace", "listWorkspace"),
+  listThreads: id => ipcRenderer.invoke("desktop-project", id, "listThreads"),
+  createThread: (id, title) => ipcRenderer.invoke("desktop-project", id, "createThread", title),
+  switchThread: (id, threadId) => ipcRenderer.invoke("desktop-project", id, "switchThread", threadId),
+  renameThread: (id, threadId, title) => ipcRenderer.invoke("desktop-project", id, "renameThread", threadId, title),
+  archiveThread: (id, threadId) => ipcRenderer.invoke("desktop-project", id, "archiveThread", threadId),
+  restoreThread: (id, threadId) => ipcRenderer.invoke("desktop-project", id, "restoreThread", threadId),
+  deleteThread: (id, threadId) => ipcRenderer.invoke("desktop-project", id, "deleteThread", threadId),
+  deleteGroup: groupId => ipcRenderer.invoke("desktop-workspace", "deleteGroup", groupId),
+  deleteProject: request => ipcRenderer.invoke("desktop-project", request.projectId, "deleteProject", request),
+  steerChat: (id: ProjectAddress, turnId: string, text: string, creationMode?: CreationMode) => ipcRenderer.invoke("desktop-project", id, "steerChat", turnId, text, creationMode),
+  cancelChat: (id: ProjectAddress, turnId?: string) =>
     ipcRenderer.invoke("desktop-project", id, "cancelChat", turnId),
   onChatProgress: (listener: (id: string, turnId: string, event: ChatProgress) => void) => {
     const f = (_: unknown, id: string, payload: { turnId: string; event: ChatProgress }) =>
@@ -374,7 +382,7 @@ const desktop: Desktop = {
     return () => ipcRenderer.removeListener("chat-delta", f);
   },
   platform: process.platform,
-  summary: (id: string) => ipcRenderer.invoke("desktop-project", id, "summary"),
+  summary: (id: ProjectAddress) => ipcRenderer.invoke("desktop-project", id, "summary"),
   add: (id: string, name: string, preset: string) =>
     ipcRenderer.invoke("desktop-project", id, "add", name, preset),
   pan: (id: string, track: string, value: number, revision: number) =>

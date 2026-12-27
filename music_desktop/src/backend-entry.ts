@@ -58,8 +58,8 @@ import {
   McpCapabilityPort, StdioMcpClient, hostArguments,
 } from "../../music_agent_core/index.ts";
 import { createDesktopChat, refineWithAgent, type ManualEditCursor, type ManualEditSync } from "./chat-service.ts";
-import { emptyHistory, readJson, writeJsonAtomic, type ChatConfig, type PendingEdits } from "./context-manager.ts";
-import type { EditorSelection, LockScopeInput, ManualEdit, ProjectResultSnapshot, VelocityEditResult } from "./sync-types.ts";
+import { emptyHistory, readJson, reconcileTurnSnapshots, repairHistory, writeJsonAtomic, type ChatConfig, type ChatHistory, type PendingEdits } from "./context-manager.ts";
+import type { EditorSelection, LockScopeInput, ManualEdit, ProjectResultSnapshot, TurnOutcome, VelocityEditResult } from "./sync-types.ts";
 import { constants, writeFileSync, rmSync, existsSync } from "node:fs";
 import {
   copyFile,
@@ -364,10 +364,62 @@ type SessionOptions = [
   ledgerDirectory?: string,
   onCatalogChange?: () => void,
   captureTelemetry?: () => TelemetryEmitter | undefined,
+  requireSettled?: boolean,
 ];
 type ProjectSession = Awaited<ReturnType<typeof openProject>>;
 type ProjectSlot = { root: string; opening: Promise<ProjectSession>; closing?: Promise<void> };
 const projects = new Map<string, ProjectSlot>();
+
+function projectStorageLease(root: string, resources: string) {
+  const binary = process.platform === "linux" ? undefined
+    : join(resources, process.platform === "win32" ? "music-engine.exe" : "music-engine");
+  return writerLease(join(root, "desktop.events.json.lock"), binary);
+}
+
+export async function withProjectStorage<T>(root: string, resources: string, work: (ownsProject: () => boolean) => Promise<T>) {
+  if (!(await lstat(root)).isDirectory()) throw Error("invalid_project_directory");
+  const lease = await projectStorageLease(await realpath(root), resources);
+  try { return await work(lease.active); }
+  finally { await lease.close(); }
+}
+
+async function diskFile(file: string) {
+  return lstat(file).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+}
+
+function storedChatPaths(root: string, manifest?: ThreadManifest) {
+  return manifest ? manifest.threads.map(t => threadPaths(root, t.threadId))
+    : [{ historyFile: join(root, "desktop-chat.json"), receiptFile: join(root, "desktop-chat-pending.json") }];
+}
+
+export async function assertThreadReceiptsSettled(root: string, manifest?: ThreadManifest) {
+  if (await diskFile(join(root, ".pending-project-group.json"))) throw Error("pending_project_work");
+  for (const { receiptFile } of storedChatPaths(root, manifest))
+    if (await diskFile(receiptFile)) throw Error("pending_project_work");
+}
+
+async function assertDiskSettled(root: string, manifest?: ThreadManifest) {
+  await assertThreadReceiptsSettled(root, manifest);
+  const snapshot = await readJson(join(root, "music_invariants.json")) as { recovery_required?: boolean; disk_reopen_required?: boolean } | undefined;
+  if (snapshot?.recovery_required || snapshot?.disk_reopen_required) throw Error("pending_project_work");
+  for (const { historyFile } of storedChatPaths(root, manifest)) {
+    const info = await diskFile(historyFile);
+    if (!info) continue;
+    if (!info.isFile()) throw Error("invalid_desktop_chat_history");
+    const history = await readJson(historyFile) as ChatHistory | unknown[];
+    if (Array.isArray(history)) continue;
+    if (history?.schemaVersion !== 2 || !Array.isArray(history.messages)) throw Error("invalid_desktop_chat_history");
+    const interrupted = history.interruptedWrite?.turnId ?? history.lastCommittedTurnId;
+    if (history.ptcRecovery?.pendingExports?.length ||
+        ((history.interruptedWrite || history.lastTurnOutcome?.writeState === "uncertain" ||
+          history.lastTurnOutcome?.failure?.code === "write_interrupted") &&
+          (!interrupted || history.reconciledTurnId !== interrupted)))
+      throw Error("pending_project_work");
+  }
+}
 
 // Reserve a slot before starting MCP, including concurrent opens. Main still
 // chooses the idle project to evict. A thread never consumes a second slot.
@@ -386,8 +438,7 @@ export async function openTask(root: string, resources: string, runtime: string,
   }
   if (projects.size >= 4) throw Error("四个创作会话均在使用中，请等待其中一个完成");
   async function start() {
-    const binary = join(resources, process.platform === "win32" ? "music-engine.exe" : "music-engine");
-    const lease = await writerLease(join(root, "desktop.events.json.lock"), process.platform === "linux" ? undefined : binary);
+    const lease = await projectStorageLease(root, resources);
     try {
       const task = await openProject(root, resources, runtime, lease.active, options);
       const close = task.close;
@@ -407,7 +458,7 @@ export async function openTask(root: string, resources: string, runtime: string,
 }
 
 async function openProject(root: string, resources: string, runtime: string, ownsProject: () => boolean,
-  [onAudio, onModelEdit, onToolEvent, onSyncChange, ledgerDirectory, onCatalogChange, captureTelemetry]: SessionOptions) {
+  [onAudio, onModelEdit, onToolEvent, onSyncChange, ledgerDirectory, onCatalogChange, captureTelemetry, requireSettled]: SessionOptions) {
   const taskId = basename(root);
   // Native picker resolution already happened in Main, including external
   // projects. Bind store calls to that exact leased directory.
@@ -419,6 +470,13 @@ async function openProject(root: string, resources: string, runtime: string, own
       return root;
     },
   }, id => id === taskId && ownsProject()) : undefined;
+  if (requireSettled) {
+    const stored = threads && await threads.readManifest(taskId).catch(error => {
+      if (error.message !== "thread_manifest_missing") throw error;
+      return undefined;
+    });
+    await assertDiskSettled(root, stored);
+  }
   // Standalone, non-workspace callers have no UUID or thread manifest.
   const manifest = await threads?.migrateProject(taskId, undefined, await folders.folderOf(taskId));
   let activeThreadId = manifest?.activeThreadId ?? "";
@@ -4216,6 +4274,34 @@ async function openProject(root: string, resources: string, runtime: string, own
     });
   }
 
+  function requireIdleThreads() {
+    const flags = memory.snapshot();
+    if (turns.size || transactions.owner() || transactions.mixFrozen() || listening.pending() ||
+        flags.recovery_required || flags.disk_reopen_required || [...chats.values()].some(chat => {
+          const state = chat.syncState();
+          return state.activeTurnId || state.pendingSaveTurnId || chat.requiresReopen();
+        })) throw Error("pending_project_work");
+  }
+
+  function retireThread(id: string, remove: boolean) {
+    requireIdleThreads();
+    return projectWrite(activeThreadId, async () => {
+      requireIdleThreads();
+      if (!threads) throw Error("thread_manifest_missing");
+      await assertThreadReceiptsSettled(root, await threads.readManifest(taskId));
+      const next = await (remove ? threads.deleteThread(taskId, id) : threads.archiveThread(taskId, id));
+      if (remove) {
+        await chats.get(id)?.close();
+        chats.delete(id);
+      }
+      activeThreadId = next.activeThreadId;
+      if (!chats.has(activeThreadId))
+        chats.set(activeThreadId, await threadContext.run(activeThreadId, () => openChat(activeThreadId)));
+      syncChanged();
+      return next;
+    });
+  }
+
   return {
     ...scopedApi(),
     getSyncState(id = activeThreadId) {
@@ -4243,6 +4329,25 @@ async function openProject(root: string, resources: string, runtime: string, own
     },
     createThread(title = "新对话") {
       return projectWrite(activeThreadId, async () => projectView(await visit({ title })));
+    },
+    renameThread(id: string, title: string) {
+      return projectWrite(activeThreadId, () => threads!.renameThread(taskId, id, title));
+    },
+    restoreThread(id: string) {
+      return projectWrite(activeThreadId, () => threads!.restoreThread(taskId, id));
+    },
+    archiveThread: (id: string) => retireThread(id, false),
+    deleteThread: (id: string) => retireThread(id, true),
+    async saveForFork() {
+      requireIdleThreads();
+      return projectWrite(activeThreadId, async () => {
+        requireIdleThreads();
+        const manifest = await threads!.readManifest(taskId);
+        await assertDiskSettled(root, manifest);
+        await flushTurn();
+        await api.saveProject();
+        await assertDiskSettled(root, manifest);
+      });
     },
     async close() {
       closing = true;
@@ -4415,9 +4520,66 @@ async function loadPendingEdits(file: string): Promise<PendingEdits | ManualEdit
   return log;
 }
 
+function forkOutcome(outcome: TurnOutcome) {
+  const { writeReceipts, suggestion, failure, activity, ...settled } = outcome;
+  const cleanActivity = activity && { ...activity, tools: (activity.tools ?? []).map(tool => {
+    const { threadId, ...event } = tool as ChatToolEvent;
+    return event;
+  }) };
+  if (!failure) return { ...settled, activity: cleanActivity };
+  const { writeReceipts: receipts, suggestion: recoveryHint, resume, ...historicalFailure } = failure;
+  return { ...settled, activity: cleanActivity, failure: { ...historicalFailure, retryable: false } };
+}
+
+async function inheritForkThreads(source: string, staging: string, manifest: ThreadManifest, taskId: string) {
+  const ids = new Map(manifest.threads.map(thread => [thread.threadId, "thread-" + randomUUID().replaceAll("-", "")]));
+  const base = join(staging, "threads");
+  const now = Date.now();
+  await mkdir(base, { mode: 0o700 });
+  const threads: ThreadManifest["threads"] = [];
+  for (const thread of manifest.threads) {
+    const id = ids.get(thread.threadId)!;
+    const target = threadPaths(staging, id);
+    await mkdir(dirname(target.historyFile), { mode: 0o700 });
+    const historyFile = threadPaths(source, thread.threadId).historyFile;
+    const stored = await readJson(historyFile) as ChatHistory | unknown[] | undefined;
+    if (stored !== undefined) {
+      // Normalize in memory so recovery records never enter the staging tree.
+      const original = Array.isArray(stored) ? { ...emptyHistory(), messages: repairHistory(stored) }
+        : { ...stored, messages: repairHistory(stored.messages) };
+      reconcileTurnSnapshots(original);
+      const compaction = original.compaction && {
+        ...original.compaction, anchor: "", lockedScopes: [], calibration: undefined,
+      };
+      const turnSnapshots = original.turnSnapshots && Object.fromEntries(
+        Object.entries(original.turnSnapshots).map(([turn, { session_id, manualEdits, ...snapshot }]) => [turn, snapshot]));
+      await writeJsonAtomic(target.historyFile, {
+        ...emptyHistory(), messages: original.messages, compaction, turnSnapshots,
+        lastCommittedTurnId: original.lastCommittedTurnId,
+        lastTurnOutcome: original.lastTurnOutcome && forkOutcome(original.lastTurnOutcome),
+        turnOutcomes: original.turnOutcomes && Object.fromEntries(
+          Object.entries(original.turnOutcomes).map(([turn, outcome]) => [turn, outcome && forkOutcome(outcome)])),
+      });
+    }
+    const { messages, replies, turnIds, sentAt, readOnlyTurns, creationModes, compaction } = thread.state;
+    threads.push({
+      threadId: id, title: thread.title, status: thread.status, createdAt: now, updatedAt: now, lastAccessedAt: 0,
+      state: { messages, replies, turnIds, sentAt, readOnlyTurns, creationModes, compaction,
+        draft: "", queue: [], lastAckedEditSeq: 0 },
+    });
+  }
+  const { groupId, title, customTitle, projectName } = manifest.project;
+  await writeJsonAtomic(join(base, "manifest.json"), {
+    version: 1, project: { id: taskId, groupId, title: title + " · 分支", customTitle, projectName },
+    defaultThreadId: ids.get(manifest.defaultThreadId)!, activeThreadId: ids.get(manifest.activeThreadId)!, threads,
+  } satisfies ThreadManifest);
+}
+
 export async function migrateForkContext(
-  source: string, staging: string, sourceRef: string, targetRef: string, taskId: string,
+  source: string, staging: string, sourceRef: string, targetRef: string, taskId: string, manifest?: ThreadManifest,
 ) {
+  await assertDiskSettled(source, manifest);
+  if (manifest) await inheritForkThreads(source, staging, manifest, taskId);
   // The reference library, source associations and receipts belong to the original task.
   // The fork only inherits readable audio sources, which can be analyzed in its own library.
   await new WorkbenchStateStore(staging, taskId, "lite").update({
@@ -4432,13 +4594,14 @@ export async function migrateForkContext(
       session_id: undefined, project_group_id: undefined, project_operation_id: undefined, calibration_evidence: undefined, anchor_gate: undefined,
       audit_revision: undefined, export_revision: undefined, active_checkpoint_id: undefined,
       checkpoints: [], transition_ids: undefined, transition_boundaries: undefined,
+      recovery_required: undefined, disk_reopen_required: undefined,
     });
     memory.invalidateEvidence();
     await memory.saveToFile(join(staging, "music_invariants.json"));
   }
-  const pend = join(source, "pending-manual-edits.json");
-  if (await readJson(pend) !== undefined)
-    await writeJsonAtomic(join(staging, "pending-manual-edits.json"), await loadPendingEdits(pend));
+  await writeJsonAtomic(join(staging, "pending-manual-edits.json"), {
+    version: 1, headSeq: 0, floorSeq: 0, baselineGeneration: 0, edits: [], watermarks: {},
+  } satisfies ManualEditLog);
   const store = new AudioReadingStore(source, basename(source));
   if (!existsSync(store.filePath)) return;
   const root = await realpath(source);

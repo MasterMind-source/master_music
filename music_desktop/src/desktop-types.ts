@@ -45,6 +45,9 @@ export type ThreadManifest = {
   activeThreadId: string;
   threads: Thread[];
 };
+export type ThreadView = ThreadManifest & { projectSnapshot: Summary; syncState: SyncState };
+export type ProjectAddress = string | { projectId: string; threadId: string };
+export type DeleteProjectRequest = { projectId: string; confirmDeleteProject: true };
 export type ThreadWorkspace = {
   groups: Group[];
   projects: ThreadManifest[];
@@ -757,8 +760,8 @@ export interface Desktop extends ListenDesktop {
       provider: string | ProviderInput,
     ): Promise<{ models: string[]; message?: string }>;
   };
-  syncState(id: string): Promise<SyncState>;
-  reopen(id: string): Promise<void>;
+  syncState(id: ProjectAddress): Promise<SyncState>;
+  reopen(id: ProjectAddress): Promise<void>;
   timeline(id: string): Promise<import("./sync-types").RunEvent[]>;
   exportDiagnostics(id: string): Promise<boolean>;
   diagnostics(id: string): Promise<unknown>;
@@ -811,16 +814,26 @@ export interface Desktop extends ListenDesktop {
   presets: (
     id: string,
   ) => Promise<{ id: string; label: string; category: string; source?:string; soundId?:string; aliases?:string[]; tags?:string[]; contentSha256?:string }[]>;
-  command(id: string, text: string | StyleRequest, readOnly?: boolean): Promise<string | StyleGuidance>;
+  command(id: ProjectAddress, text: string | StyleRequest, readOnly?: boolean): Promise<string | StyleGuidance>;
   copyText(text: string): Promise<void>;
-  chat: (id: string, text: string, style?: ReplyStyleId, turnId?: string, selection?: EditorSelection, readOnly?: boolean, preferences?: TurnPreferences) => Promise<ChatReply | { failure: ChatFailure; text?: string }>;
-  compactChat(id: string,pick?:TurnPreferences["model"]): Promise<string>;
-  retryChatSave(id: string, turnId: string): Promise<import("./sync-types").TurnOutcome>;
-  resetChat(id: string): Promise<void>;
-  forkThread(sourceTaskId: string): Promise<{ id: string }>;
-  deleteThread: (id: string) => Promise<void>;
-  steerChat: (id: string, turnId: string, text: string, creationMode?: CreationMode) => Promise<void>;
-  cancelChat: (id: string, turnId?: string) => Promise<void>;
+  chat: (id: ProjectAddress, text: string, style?: ReplyStyleId, turnId?: string, selection?: EditorSelection, readOnly?: boolean, preferences?: TurnPreferences) => Promise<ChatReply | { failure: ChatFailure; text?: string }>;
+  compactChat(id: ProjectAddress,pick?:TurnPreferences["model"]): Promise<string>;
+  retryChatSave(id: ProjectAddress, turnId: string): Promise<import("./sync-types").TurnOutcome>;
+  resetChat(id: ProjectAddress): Promise<void>;
+  forkProject(sourceProjectId: string): Promise<{ id: string }>;
+  forkThread(sourceProjectId: string): Promise<{ id: string }>;
+  listWorkspace(): Promise<ThreadWorkspace>;
+  listThreads(projectId: string): Promise<Thread[]>;
+  createThread(projectId: string, title?: string): Promise<ThreadView>;
+  switchThread(projectId: string, threadId: string): Promise<ThreadView>;
+  renameThread(projectId: string, threadId: string, title: string): Promise<ThreadManifest>;
+  archiveThread(projectId: string, threadId: string): Promise<ThreadManifest>;
+  restoreThread(projectId: string, threadId: string): Promise<ThreadManifest>;
+  deleteThread(projectId: string, threadId: string): Promise<ThreadManifest>;
+  deleteGroup(groupId: string): Promise<Group[]>;
+  deleteProject(request: DeleteProjectRequest): Promise<void>;
+  steerChat: (id: ProjectAddress, turnId: string, text: string, creationMode?: CreationMode) => Promise<void>;
+  cancelChat: (id: ProjectAddress, turnId?: string) => Promise<void>;
   onChatProgress: (f: (id: string, turnId: string, event: ChatProgress) => void) => () => void;
   onChatThinking: (f: (id: string, text: string, turnId: string) => void) => () => void;
   onChatDelta: (f: (id: string, text: string, turnId: string) => void) => () => void;
@@ -916,9 +929,9 @@ export interface Desktop extends ListenDesktop {
   /** IPC on "desktop-project": id, "vocalDryPreview", request. */
   vocalDryPreview?(id: string, request: VocalDryPreviewRequest): Promise<VocalDryPreviewResult>;
   /** IPC on "desktop-project": id, "previewVocal", request. */
-  previewVocal?(id: string, request: VocalCandidatePreviewRequest): Promise<VocalCandidatePreviewResult>;
-  applyVocalCandidate(id: string, binding: VocalCandidateBinding): Promise<{ revision: number }>;
-  discardVocalCandidate(id: string, binding: VocalCandidateBinding): Promise<void>;
+  previewVocal?(id: ProjectAddress, request: VocalCandidatePreviewRequest): Promise<VocalCandidatePreviewResult>;
+  applyVocalCandidate(id: ProjectAddress, binding: VocalCandidateBinding): Promise<{ revision: number }>;
+  discardVocalCandidate(id: ProjectAddress, binding: VocalCandidateBinding): Promise<void>;
   /** Cancel this task's pending vocalAnalyze and vocalQuery requests. */
   cancelVocalAnalysis?(id: string): Promise<void>;
   /** Cancel this task's pending candidate vocal preview. */
@@ -935,23 +948,23 @@ export interface Desktop extends ListenDesktop {
   applyBassPreview(id: string, candidate: string): Promise<{ revision: number }>;
   discardBassPreview(id: string, candidate: string): Promise<void>;
   edit: {
-    (id: string, ...request: AudioEnvelopeEditRequest): Promise<AudioEnvelopeResult>;
-    (id: string, ...request: VocalPatchEditRequest): Promise<VocalPatchResult>;
-    (id: string, ...request: DesktopEditRequest): Promise<DesktopEditResult>;
+    (id: ProjectAddress, ...request: AudioEnvelopeEditRequest): Promise<AudioEnvelopeResult>;
+    (id: ProjectAddress, ...request: VocalPatchEditRequest): Promise<VocalPatchResult>;
+    (id: ProjectAddress, ...request: DesktopEditRequest): Promise<DesktopEditResult>;
     /** Existing callers construct their action and step arrays dynamically. */
-    (id: string, track: string, action: string, steps: unknown[], revision: number, groupId?: string): Promise<DesktopEditResult>;
+    (id: ProjectAddress, track: string, action: string, steps: unknown[], revision: number, groupId?: string): Promise<DesktopEditResult>;
   };
-  summary: (id: string) => Promise<Summary>;
+  summary: (id: ProjectAddress) => Promise<Summary>;
   add: (id: string, name: string, preset: string) => Promise<Summary>;
-  optimizeMix(id: string, pick: ModelPick | undefined, note: string, revision: number, options?: MixOptions): Promise<MixResult>;
-  previewMix(id: string, binding: NonNullable<SyncState["pendingMix"]>, range?: MixWindow): Promise<MixResult>;
-  applyMix(id: string, binding: MixBinding): Promise<MixResult>;
-  discardMix(id: string, binding: Pick<MixBinding, "txn_id" | "candidate_revision">): Promise<void>;
+  optimizeMix(id: ProjectAddress, pick: ModelPick | undefined, note: string, revision: number, options?: MixOptions): Promise<MixResult>;
+  previewMix(id: ProjectAddress, binding: NonNullable<SyncState["pendingMix"]>, range?: MixWindow): Promise<MixResult>;
+  applyMix(id: ProjectAddress, binding: MixBinding): Promise<MixResult>;
+  discardMix(id: ProjectAddress, binding: Pick<MixBinding, "txn_id" | "candidate_revision">): Promise<void>;
   resignMix(id: string): Promise<MixResult>;
   refreshMix(id: string, revision: number): Promise<MixResult>;
   previewStatus(id: string, url: string): Promise<PreviewStatus>;
   monoCheck(id: string, url: string): Promise<{ status: "ready"; url: string } | { status: "preview_expired" }>;
-  mixerEdit(id: string, edit: MixerEdit, revision: number): Promise<void>;
+  mixerEdit(id: ProjectAddress, edit: MixerEdit, revision: number): Promise<void>;
   sendLevel(id: string, track: string, bus: string, db: number | null, revision: number): Promise<void>;
   clearSolo(id: string, revision: number): Promise<void>;
   pan(

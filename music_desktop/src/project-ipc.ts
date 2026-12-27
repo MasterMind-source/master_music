@@ -16,9 +16,10 @@ import type {
   VocalDryPreviewRequest, VocalDryPreviewResult, VocalPatchInput, VocalPatchStep,
   VocalCandidatePreviewRequest, VocalCandidatePreviewResult, VocalCandidateBinding, SyncState,
 } from "./desktop-types";
-import type { VersionPage, ProjectVersion, ImportedSample, SampleProgress, BassPreviewReport, ChatReply, Desktop, ExportFormat, ExportResult, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult } from "./desktop-types";
+import type { VersionPage, ProjectVersion, ImportedSample, SampleProgress, BassPreviewReport, ChatReply, Desktop, ExportFormat, ExportResult, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult, ThreadView, ThreadManifest } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import { projectFolders } from "./project-folders";
+import { createThreadStore } from "./thread-store";
 import { modelConnection } from "./model-connection";
 import { connectionFetch } from "./network";
 import { Telemetry } from "./telemetry";
@@ -27,7 +28,7 @@ import { writeJsonAtomic } from "./atomic-json";
 import type { BackingPreviewOptions, MicGrantManager, VocalCaptureBeginRequest, VocalCaptureFinishedTake, VocalTakeCommitRequest } from "./desktop-types";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  mkdir, open, type FileHandle,
+  lstat, mkdir, open, type FileHandle,
   writeFile,
   rm,
   unlink,
@@ -65,13 +66,26 @@ function editorSelection(raw: unknown): EditorSelection | undefined {
 function validBarRange(start: unknown, end: unknown) {
   return Number.isSafeInteger(start) && Number.isSafeInteger(end) && Number(start) >= 0 && Number(end) > Number(start);
 }
-type EnqueuedTurn = { id: string; abort: AbortController };
+type EnqueuedTurn = { id: string; abort: AbortController; threadId?: string; steer?: Task["steerChat"] };
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const threadKey = /^thread-[0-9a-f]{32}$/;
+const isThreadId = (value: unknown): value is string => typeof value === "string" && threadKey.test(value);
 const runtimeSession = () => import(pathToFileURL(path.join(resources(), "session.mjs")).href);
 
 type PublishMix = (before: PreviewAudio, after: PreviewAudio) => ReturnType<PreviewMedia["issueMix"]>;
 type PublishVocal = (bytes: PreviewFile) => { url: VocalCandidatePreviewResult["url"]; revoke: () => void };
-type Task = {
+type Task = TaskOperations & {
+  close(): Promise<void>;
+  saveForFork(): Promise<void>;
+  forThread(id: string): Promise<TaskOperations>;
+  createThread(title?: string): Promise<ThreadView>;
+  switchThread(id: string): Promise<ThreadView>;
+  renameThread(id: string, title: string): Promise<ThreadManifest>;
+  archiveThread(id: string): Promise<ThreadManifest>;
+  restoreThread(id: string): Promise<ThreadManifest>;
+  deleteThread(id: string): Promise<ThreadManifest>;
+};
+type TaskOperations = {
   recordingDirectory(): Promise<string>;
   commitRecording(input: VocalTakeCommitRequest, fileName: string, take: VocalCaptureFinishedTake, signal: AbortSignal): Promise<ImportedSample>;
   backingPreview(options: BackingPreviewOptions): Promise<{ bytes: PreviewAudio; sampleRate: number; durationSec: number }>;
@@ -141,7 +155,6 @@ type Task = {
   retryChatSave: (turnId: string) => ReturnType<Desktop["retryChatSave"]>;
   resetChat(): Promise<void>;
   compactChat(config?: ChatConfig): Promise<string>;
-  saveProject(): Promise<unknown>;
   pan(track: string, value: number, rev: number): Promise<unknown>;
   adjustVelocity(track: string, start: number, end: number, delta: number, revision: number): ReturnType<Desktop["adjustVelocity"]>;
   referenceHarmonySources(): ReturnType<Desktop["referenceHarmonySources"]>;
@@ -240,7 +253,6 @@ type Task = {
   gain(id: string, db: number, revision: number): Promise<unknown>;
   midi(): Promise<Uint8Array>;
   render(start?: number, end?: number): Promise<Uint8Array>;
-  close(): Promise<void>;
 };
 type StagedTake = { path: string; take: VocalCaptureFinishedTake; committing?: boolean; discarding?: boolean };
 type RecordingState = {
@@ -638,6 +650,19 @@ export function installProjects(
   micGrants?: MicGrantManager,
 ) {
   const folders = projectFolders(app.getPath("userData"));
+  const workspace = createThreadStore(folders, () => false);
+  async function withStoredProject<T>(id: string, work: (store: typeof workspace, root: string) => Promise<T>) {
+    const root = await folders.directory(id);
+    const { withProjectStorage } = await runtimeSession();
+    return await withProjectStorage(root, resources(), (ownsProject: () => boolean) =>
+      work(createThreadStore(folders, key => key === id && ownsProject()), root)) as T;
+  }
+  async function readProjectManifest(id: string) {
+    return workspace.readManifest(id).catch(async error => {
+      if (error.message !== "thread_manifest_missing") throw error;
+      return withStoredProject(id, async store => store.migrateProject(id, undefined, await folders.folderOf(id)));
+    });
+  }
   const media = new PreviewMedia();
   const vocalMedia = new PreviewMedia();
   const vocalPreviewJobs = new Map<string, AbortController>();
@@ -652,8 +677,9 @@ export function installProjects(
   const results = new Map<string, RefineState>();
   const automatic = new Map<string, string>();
   const deleting = new Set<string>();
+  const settling = new Set<string>();
   function startRefine(id: string, entry: Session, config: ChatConfig, options: RefineOptions, auto = false) {
-    if (closing || deleting.has(id) || deleted.has(id) || sessions.get(id) !== entry) throw Error("会话已关闭");
+    if (closing || deleting.has(id) || settling.has(id) || deleted.has(id) || sessions.get(id) !== entry) throw Error("会话已关闭");
     const status = audio.status(config);
     if (!status.verified || options?.consent !== true || options.targetEndpoint !== status.endpointKey)
       throw Error("请先在模型连接中完成音频检测，并授权本次听审");
@@ -852,7 +878,7 @@ export function installProjects(
     for (const url of entry.referenceStemUrls ?? []) media.revoke(url, id);
     entry.referenceStemUrls = undefined;
   }
-  function acquire(id: string) {
+  function acquire(id: string, requireSettled = false) {
     const existing = sessions.get(id);
     if (existing) {
       existing.lastUsed = ++clock;
@@ -861,12 +887,17 @@ export function installProjects(
     // Serialize admissions while letting work on open tasks proceed independently.
     const work = opening.then(async () => {
       if (closing) throw Error("窗口已关闭");
+      const admitted = sessions.get(id);
+      if (admitted) {
+        admitted.lastUsed = ++clock;
+        return admitted;
+      }
       if (sessions.size >= 4) {
         const oldest = [...sessions]
           .filter(([key, entry]) => !entry.recording?.writer && !entry.recording?.takes.size &&
             !(entry.recording?.grantedUntil && entry.recording.grantedUntil > Date.now()) && !entry.busyChat &&
-            !leases.has(key) && !queues.has(key) && !entry.task.getSyncState().pendingMix &&
-            entry.task.getSyncState().vocalCandidate?.state !== "pending")
+            !leases.has(key) && !queues.has(key) && !entry.task.getSyncState().candidateOwner &&
+            !entry.task.getSyncState().pendingMix && entry.task.getSyncState().vocalCandidate?.state !== "pending")
           .sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
         if (!oldest) throw Error("四个创作会话均在使用中，请等待其中一个完成");
         await closeSession(oldest[0]);
@@ -893,6 +924,7 @@ export function installProjects(
           }
         },
         () => telemetry.capture(),
+        requireSettled,
       );
       const entry: Session = { task, lastUsed: ++clock, busyChat: false };
       sessions.set(id, entry);
@@ -941,12 +973,12 @@ export function installProjects(
       throw Error(code);
     }
   }
-  async function forkThread(id: string, entry: Session) {
-    if (entry.task.getSyncState().pendingSaveTurnId) throw Error("请先补存上一轮聊天记录，再复制任务。");
-    if (entry.busyChat) throw Error("请先暂停当前对话");
+  async function forkProject(id: string) {
     const source = await folders.directory(id);
+    if (!(await lstat(source)).isDirectory()) throw Error("invalid_project_directory");
+    const entry = await acquire(id, true);
     const tasks = path.dirname(source);
-    await entry.task.saveProject();
+    await entry.task.saveForFork();
     const ref = await readFile(
       path.join(source, "desktop-project-ref"),
       "utf8",
@@ -956,52 +988,48 @@ export function installProjects(
     await closeSession(id); // copy-project requires the source engine lease to be released.
     const taskId = randomUUID();
     const projectFolder = await folders.folderOf(id);
-    return folders.withNewTask(projectFolder, taskId, async destination => {
-      const staging = await mkdtemp(path.join(tasks, ".fork-"));
-      const targetRef = "projects/forked";
-      try {
-        await mkdir(path.join(staging, "projects"), { mode: 0o700 });
-        const copied = path.join(staging, targetRef);
-        await copyProject(project, copied, [source], source);
-        // The engine writes canonical media paths. Point them at the published
-        // directory before publishing the complete task with a single rename.
-        const manifest = path.join(copied, "project.mproj.json");
-        const data = JSON.parse(await readFile(manifest, "utf8"));
-        if (!["1.0", "2.0"].includes(data.schema_version)) throw Error("unsupported_schema_version");
-        for (const track of data.tracks) {
-          for (const region of track.audio_regions ?? []) {
-            region.source_path = path.join(
-              destination,
-              targetRef,
-              path.basename(region.source_path),
-            );
+    return withStoredProject(id, async store => {
+      const manifest = await store.readManifest(id);
+      return folders.withNewTask(projectFolder, taskId, async destination => {
+        const staging = await mkdtemp(path.join(tasks, ".fork-"));
+        const targetRef = "projects/forked";
+        try {
+          await mkdir(path.join(staging, "projects"), { mode: 0o700 });
+          const copied = path.join(staging, targetRef);
+          await copyProject(project, copied, [source], source);
+          // The engine writes canonical media paths. Point them at the published
+          // directory before publishing the complete task with a single rename.
+          const projectManifest = path.join(copied, "project.mproj.json");
+          const data = JSON.parse(await readFile(projectManifest, "utf8"));
+          if (!["1.0", "2.0"].includes(data.schema_version)) throw Error("unsupported_schema_version");
+          for (const track of data.tracks) {
+            for (const region of track.audio_regions ?? []) {
+              region.source_path = path.join(
+                destination,
+                targetRef,
+                path.basename(region.source_path),
+              );
+            }
           }
+          await writeFile(projectManifest, JSON.stringify(data));
+          const meta = await readSongMeta(source);
+          if (Object.keys(meta).length) await writeSongMeta(staging, meta);
+          const { copyProjectSkills, migrateForkContext } = await runtimeSession();
+          copyProjectSkills(source, staging, path.join(resources(), "skills"));
+          await migrateForkContext(source, staging, ref, targetRef, taskId, manifest);
+          await writeFile(path.join(staging, "desktop-project-ref"), targetRef, {
+            mode: 0o600,
+          });
+          await rename(staging, destination);
+          return { id: taskId };
+        } catch (error) {
+          await rm(staging, { recursive: true, force: true });
+          throw error;
         }
-        await writeFile(manifest, JSON.stringify(data));
-        // Keep all settled outcomes, including the project snapshot from each turn.
-        await copyFile(
-          path.join(source, "desktop-chat.json"),
-          path.join(staging, "desktop-chat.json"),
-        ).catch((error) => {
-          if (error.code !== "ENOENT") throw error;
-        });
-        const meta = await readSongMeta(source);
-        if (Object.keys(meta).length) await writeSongMeta(staging, meta);
-        const { copyProjectSkills, migrateForkContext } = await runtimeSession();
-        copyProjectSkills(source, staging, path.join(resources(), "skills"));
-        await migrateForkContext(source, staging, ref, targetRef, taskId);
-        await writeFile(path.join(staging, "desktop-project-ref"), targetRef, {
-          mode: 0o600,
-        });
-        await rename(staging, destination);
-        return { id: taskId };
-      } catch (error) {
-        await rm(staging, { recursive: true, force: true });
-        throw error;
-      }
+      });
     });
   }
-  async function run(id: string, op: string, args: unknown[], turn?: EnqueuedTurn) {
+  async function run(id: string, op: string, args: unknown[], turn?: EnqueuedTurn, threadId?: string) {
     if (closing) throw new Error("窗口已关闭");
     if (op === "getSongMeta" && !args.length) return readSongMeta(await folders.directory(id));
     if (op === "setSongMeta" && args.length === 1) return writeSongMeta(await folders.directory(id), args[0]);
@@ -1083,7 +1111,7 @@ export function installProjects(
     // Historical playback must never reopen a closed writer or evict another session.
     if (op === "auditionVersion" && !sessions.has(id)) throw Error("工程会话已关闭，请重新打开版本列表。");
     const entry = await acquire(id);
-    const task = entry.task;
+    const task = threadId === undefined ? entry.task : await entry.task.forThread(threadId);
     if (op === "applyVocalCandidate" || op === "discardVocalCandidate") {
       if (entry.busyChat || leases.has(id) || audioJobs.has(id) || mixJobs.has(id))
         throw Error("请等待当前任务结束");
@@ -1139,7 +1167,6 @@ export function installProjects(
       if (entry.busyChat || leases.has(id)) throw Error("请等待当前任务结束");
       return task.renameProject(name.trim(), Number(revision));
     }
-    if (op === "forkThread") return forkThread(id, entry);
     if (op === "retryChatSave" && typeof args[0] === "string" && uuid.test(args[0])) return task.retryChatSave(args[0]);
     if (op === "resetChat") return task.resetChat();
     if (op === "compactChat" || op === "command" && args[0] === "/compact") {
@@ -1185,15 +1212,19 @@ export function installProjects(
         return { providerId: "", modelId: "", baseUrl: "", configGeneration: 0, proxyUrl: undefined, protocol: "openai-completions" as const, effortDefault: false, apiKey: undefined };
       });
       if (closing) throw Error("窗口已关闭");
+      const owner = task.getSyncState().threadId;
+      const chatTask = owner && threadId === undefined ? await entry.task.forThread(owner) : task;
+      turn.threadId = owner;
       entry.busyChat = true;
       entry.activeChat = turn;
+      turn.steer = chatTask.steerChat;
       const completion = Promise.resolve()
         .then(() =>
-          task.chat(
+          chatTask.chat(
             args[0] as string,
             config,
-            (text) => emit("chat-delta", id, { text, turnId: turn.id }),
-            (text) => emit("chat-thinking", id, { text, turnId: turn.id }),
+            (text) => emit("chat-delta", id, { text, turnId: turn.id, threadId: owner }),
+            (text) => emit("chat-thinking", id, { text, turnId: turn.id, threadId: owner }),
             resolveReplyStyle(args[1]),
             { creationMode, vocalTask, referenceAction, readOnly: args[4] === true, selection: editorSelection(args[3]), turnId: turn.id, signal: turn.abort.signal,
               isListeningActive: () => leases.has(id) || audioJobs.get(id)?.turnId !== undefined,
@@ -1219,12 +1250,12 @@ export function installProjects(
             sessions.get(id) !== entry
           )
             return;
-          const state = task.getSyncState();
+          const state = entry.task.getSyncState();
           const outcome = state.lastTurnOutcome;
           const activity = outcome?.activity;
           const key = automatic.get(id);
           if (
-            state.lastCommittedTurnId === turn.id &&
+            state.threadId === owner && state.lastCommittedTurnId === turn.id &&
             outcome?.status === "completed" &&
             activity?.delivery?.saved &&
             activity.delivery.formAudit === "complete" &&
@@ -1905,7 +1936,7 @@ export function installProjects(
       throw Error(recordingArity.has(method) ? "recording_invalid_args" : "recording_forbidden");
     // No acquire, task creation or replay on this channel.
     const entry = sessions.get(id);
-    if (!entry || closing || deleted.has(id) || deleting.has(id)) throw Error("recording_inactive_task");
+    if (!entry || closing || deleted.has(id) || deleting.has(id) || settling.has(id)) throw Error("recording_inactive_task");
     const sender = event.sender;
     if (entry.recording && entry.recording.sender !== sender) throw Error("recording_forbidden");
     watchRecording(sender);
@@ -2109,10 +2140,139 @@ export function installProjects(
       // Headless systems may report support without a usable notification service.
     }
   });
-  ipcMain.handle("desktop-project", async (event, id, op: unknown, ...args) => {
-    if (!trustedSender(event) || typeof id !== "string" || !uuid.test(id) || typeof op !== "string")
-      throw new Error("无效任务");
+  ipcMain.handle("desktop-workspace", async (event, op: unknown, ...args) => {
+    if (!trustedSender(event) || closing) throw Error("invalid_workspace_request");
+    if (op === "deleteGroup" && args.length === 1 && isScopeIdentifier(args[0], 256))
+      return workspace.deleteGroup(args[0]);
+    if (op !== "listWorkspace" || args.length) throw Error("invalid_workspace_request");
+    for (const { id } of await folders.discover()) {
+      await enqueue(id, async () => {
+        if (!deleted.has(id) && !deleting.has(id)) await readProjectManifest(id);
+      });
+    }
+    return workspace.rebuildWorkspace();
+  });
+
+  function requireSettledSession(id: string) {
+    const entry = sessions.get(id);
+    const recording = entry?.recording;
+    const sync = entry?.task.getSyncState();
+    if (entry?.busyChat || chatTurns.has(id) || recording?.writer || recording?.takes.size || recording?.rendering ||
+        leases.has(id) || mixJobs.has(id) || audioJobs.has(id) || sampleJobs.has(id) || referenceJobs.has(id) ||
+        styleJobs.has(id) || amtSetupOwner === id || sync?.candidateOwner ||
+        sync?.pendingMix || sync?.vocalCandidate?.state === "pending")
+      throw Error("pending_project_work");
+  }
+
+  async function deleteProject(id: string) {
+    deleting.add(id);
+    try {
+      cancelGuidance(id);
+      cancelVocalJobs(id, true);
+      cancelVocalJobs(id, false);
+      for (const turn of chatTurns.get(id)?.values() ?? []) turn.abort.abort();
+      sampleJobs.get(id)?.abort();
+      referenceJobs.get(id)?.abort();
+      if (amtSetupOwner === id) amtSetupOwner = "";
+      sessions.get(id)?.task.cancelAmtSetup();
+      mixJobs.get(id)?.abort();
+      leases.get(id)?.cancel();
+      audioJobs.get(id)?.abort.abort();
+      for (const [key, job] of exportJobs) if (key.startsWith(id + "/")) job.abort.abort();
+      return await enqueue(id, async () => {
+        await closeSession(id);
+        await Promise.allSettled(recordingCleanup);
+        const info = await lstat(await folders.directory(id)).catch(error => {
+          if (error.code !== "ENOENT") throw error;
+          return undefined;
+        });
+        if (info) {
+          await withStoredProject(id, async store => {
+            await store.migrateProject(id, undefined, await folders.folderOf(id));
+            await store.deleteProject(id, { confirmProjectId: id });
+          });
+        } else await folders.forget(id);
+        automatic.delete(id);
+        results.delete(id);
+        deleted.add(id);
+      });
+    } finally {
+      deleting.delete(id);
+    }
+  }
+
+  const scopedOperations = new Set([
+    "chat", "command", "steerChat", "cancelChat", "resetChat", "retryChatSave", "compactChat",
+    "syncState", "summary", "reopen", "edit", "mixerEdit", "applyMix", "discardMix", "previewMix",
+    "optimizeMix", "applyVocalCandidate", "discardVocalCandidate", "previewVocal",
+  ]);
+  ipcMain.handle("desktop-project", async (event, address: unknown, op: unknown, ...args) => {
+    if (!trustedSender(event) || typeof op !== "string") throw Error("无效任务");
+    const addressed = isPlainObject(address);
+    const id = addressed ? address.projectId : address;
+    const threadId = addressed ? address.threadId : undefined;
+    if (typeof id !== "string" || !uuid.test(id) ||
+        addressed && (!isThreadId(threadId) || !scopedOperations.has(op) ||
+          Object.keys(address).some(key => key !== "projectId" && key !== "threadId")))
+      throw Error("无效任务");
+    const scope = typeof threadId === "string" ? threadId : undefined;
     if (closing) throw Error("窗口已关闭");
+    if (op === "refineStates") return Object.fromEntries(results);
+    if (deleting.has(id) || settling.has(id) || deleted.has(id)) throw Error("会话已关闭");
+
+    if (op === "deleteProject") {
+      const request: unknown = args[0];
+      if (args.length !== 1 || !isPlainObject(request) || request.projectId !== id || request.confirmDeleteProject !== true ||
+          Object.keys(request).some(key => key !== "projectId" && key !== "confirmDeleteProject"))
+        throw Error("project_confirmation_required");
+      return deleteProject(id);
+    }
+    if (op === "listThreads") {
+      if (args.length) throw Error("invalid_thread_request");
+      return enqueue(id, async () => {
+        await readProjectManifest(id);
+        return workspace.listThreads(id);
+      });
+    }
+    if (op === "createThread") {
+      const title: unknown = args[0];
+      if (args.length > 1 || title !== undefined && !isScopeIdentifier(title, 256)) throw Error("invalid_thread_request");
+      return enqueue(id, async () => (await acquire(id)).task.createThread(title as string | undefined));
+    }
+    if (op === "switchThread" || op === "renameThread" || op === "restoreThread") {
+      const [thread, title] = args;
+      if (!isThreadId(thread) || args.length !== (op === "renameThread" ? 2 : 1) ||
+          op === "renameThread" && !isScopeIdentifier(title, 256)) throw Error("invalid_thread_request");
+      return enqueue(id, async () => {
+        const { task } = await acquire(id);
+        if (op === "renameThread") return task.renameThread(thread, title as string);
+        if (op === "restoreThread") return task.restoreThread(thread);
+        return task.switchThread(thread);
+      });
+    }
+    if (op === "forkProject" || op === "forkThread" || op === "archiveThread" || op === "deleteThread") {
+      const fork = op === "forkProject" || op === "forkThread";
+      const target = args[0];
+      if (fork ? args.length !== 0 : args.length !== 1 || !isThreadId(target)) throw Error("invalid_thread_request");
+      requireSettledSession(id);
+      settling.add(id);
+      try {
+        return await enqueue(id, async () => {
+          requireSettledSession(id);
+          if (fork) return forkProject(id);
+          const method = op === "archiveThread" ? "archiveThread" : "deleteThread";
+          const entry = sessions.get(id);
+          if (entry) return entry.task[method](target as string);
+          return withStoredProject(id, async (store, root) => {
+            const { assertThreadReceiptsSettled } = await runtimeSession();
+            await assertThreadReceiptsSettled(root, await store.readManifest(id));
+            return store[method](id, target as string);
+          });
+        });
+      } finally {
+        settling.delete(id);
+      }
+    }
     if (recordingArity.has(op)) throw Error("recording_forbidden");
     if (op === "cancelVocalPreview" || op === "cancelVocalAnalysis") {
       if (args.length) throw Error("invalid_vocal_cancel");
@@ -2145,7 +2305,8 @@ export function installProjects(
         });
         signal.throwIfAborted();
         if (previewRequest) {
-          return await entry.task.previewVocal(previewRequest, bytes => {
+          const task = scope === undefined ? entry.task : await entry.task.forThread(scope);
+          return await task.previewVocal(previewRequest, bytes => {
             signal.throwIfAborted();
             if (closing || sessions.get(id) !== entry) throw Error("render_cancelled");
             const url = vocalMedia.issue(bytes, id, undefined, false, true) as VocalCandidatePreviewResult["url"];
@@ -2169,7 +2330,7 @@ export function installProjects(
         if (!jobs?.size) vocalAnalysisJobs.delete(id);
       }
     }
-    if (["deleteThread", "resetChat", "reopen", "cancelChat", "cancelReferencePreview", "selectReferenceBundle",
+    if (["resetChat", "reopen", "cancelReferencePreview", "selectReferenceBundle",
          "readReference", "readReferenceRange", "extractReference", "generateReferenceSkillDraft"].includes(op) ||
         op === "chat" && args[4] === true || op === "command" && args[1] === true) cancelGuidance(id);
     const slash = op === "command" && args[1] !== true && typeof args[0] === "string" &&
@@ -2190,7 +2351,8 @@ export function installProjects(
         job.signal.throwIfAborted();
         if (entry.busyChat || leases.has(id)) throw Error("请等待当前任务结束");
         const kind = request.action === "start" ? request.kind : request.action === "useReference" ? "imitate" : "restyle";
-        const { commandStatus, ...result } = await telemetry.observeStyle(kind, job.signal, () => entry.task.styleCommand(request, job.signal));
+        const task = scope === undefined ? entry.task : await entry.task.forThread(scope);
+        const { commandStatus, ...result } = await telemetry.observeStyle(kind, job.signal, () => task.styleCommand(request, job.signal));
         if (result.phase === "audition" || result.phase === "inspect") changed(id);
         return slash ? result.message : result;
       }).finally(() => styleJobs.delete(id));
@@ -2211,7 +2373,6 @@ export function installProjects(
       if (!sound) throw Error("音源不在精选索引中");
       return shell.openExternal(sound.source);
     }
-    if (op === "refineStates") return Object.fromEntries(results);
     if (op === "cancelRefine") {
       const job = leases.get(id);
       if (job && args[0] === job.run) {
@@ -2290,31 +2451,17 @@ export function installProjects(
         audioJobs.delete(id);
       }
     }
-    if (op === "deleteThread" || op === "cancelSamples") {
+    if (op === "cancelSamples") {
       sampleJobs.get(id)?.abort();
-      if (op === "cancelSamples") return;
+      return;
     }
-    if (op === "deleteThread" || op === "cancelReferencePreview") {
+    if (op === "cancelReferencePreview") {
       referenceJobs.get(id)?.abort();
-      sessions.get(id)?.task.cancelReferencePreview();
+      return sessions.get(id)?.task.cancelReferencePreview();
     }
-    if (op === "deleteThread" || op === "cancelAmtSetup") {
+    if (op === "cancelAmtSetup") {
       if (amtSetupOwner === id) amtSetupOwner = "";
-      sessions.get(id)?.task.cancelAmtSetup();
-    }
-    if (op === "cancelReferencePreview" || op === "cancelAmtSetup") return;
-    if (op === "deleteThread") {
-      deleting.add(id);
-      cancelVocalJobs(id, true);
-      cancelVocalJobs(id, false);
-      const entry = sessions.get(id);
-      if (entry) disconnectRecording(id, entry);
-      mixJobs.get(id)?.abort();
-      automatic.delete(id);
-      leases.get(id)?.cancel();
-      results.delete(id);
-      emit("listen-refine", id, undefined);
-      audioJobs.get(id)?.abort.abort();
+      return sessions.get(id)?.task.cancelAmtSetup();
     }
     if (op === "cancelExport") {
       if (typeof args[0] !== "string" || !uuid.test(args[0])) throw Error("无效导出任务");
@@ -2338,15 +2485,21 @@ export function installProjects(
     }
     if (op === "steerChat") {
       const entry = sessions.get(id);
-      if (!entry || entry.activeChat?.id !== args[0] || typeof args[0] !== "string" || typeof args[1] !== "string")
+      const turn = entry?.activeChat;
+      if (!turn?.steer || turn.id !== args[0] || scope !== undefined && scope !== turn.threadId || typeof args[1] !== "string")
         throw Error("当前回合不匹配");
-      return entry.task.steerChat(args[0], args[1], checkedCreationMode(args[2]));
+      return turn.steer(turn.id, args[1], checkedCreationMode(args[2]));
     }
     if (op === "cancelChat") {
       const turns = chatTurns.get(id);
-      const target = typeof args[0] === "string" ? turns?.get(args[0]) :
-        sessions.get(id)?.activeChat ?? turns?.values().next().value;
-      target?.abort.abort();
+      const active = sessions.get(id)?.activeChat;
+      const target = typeof args[0] === "string" ? turns?.get(args[0])
+        : active && (scope === undefined || scope === active.threadId) ? active
+          : [...(turns?.values() ?? [])].find(turn => scope === undefined || scope === turn.threadId);
+      if (scope === undefined || target?.threadId === scope) {
+        cancelGuidance(id);
+        target?.abort.abort();
+      }
       return;
     }
     let turn: EnqueuedTurn | undefined;
@@ -2357,7 +2510,7 @@ export function installProjects(
       const turnId = typeof idFromRenderer === "string" ? idFromRenderer : randomUUID();
       const turns = chatTurns.get(id) ?? new Map<string, EnqueuedTurn>();
       if (turns.has(turnId)) throw Error("此对话正在运行");
-      turn = { id: turnId, abort: new AbortController() };
+      turn = { id: turnId, abort: new AbortController(), threadId: scope };
       turns.set(turnId, turn);
       chatTurns.set(id, turns);
     }
@@ -2380,21 +2533,8 @@ export function installProjects(
       referenceJobs.set(id, referenceJob);
     }
     const work = enqueue(id, async () => {
-      if (deleted.has(id)) {
-        if (op === "deleteThread") return;
-        throw Error("对话已删除");
-      }
-      if (op === "deleteThread") {
-        await closeSession(id);
-        await Promise.allSettled(recordingCleanup);
-        await rm(await folders.directory(id), {
-          recursive: true,
-          force: true,
-        });
-        deleted.add(id);
-        return;
-      }
-      const value = await run(id, op, args, turn).catch(error => reportProjectError(id, error, op));
+      if (deleted.has(id)) throw Error("会话已关闭");
+      const value = await run(id, op, args, turn, scope).catch(error => reportProjectError(id, error, op));
       if (
         [
           "command",
@@ -2429,7 +2569,6 @@ export function installProjects(
         changed(id);
       return value;
     });
-    if (op === "deleteThread") return work.finally(() => deleting.delete(id));
     if (exportKey) {
       exportJobs.set(exportKey, { abort: new AbortController(), done: work });
       return work.finally(() => { exportJobs.delete(exportKey); });

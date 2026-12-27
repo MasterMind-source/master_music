@@ -2176,10 +2176,14 @@ function App() {
                   onClick={async () => {
                     setManaging(true);
                     try {
-                      const fork = await window.desktop.forkThread(thread.id);
+                      const fork = await window.desktop.forkProject(thread.id);
                       addThread(thread.projectId, {
-                        ...thread,
                         ...fork,
+                        messages: thread.messages,
+                        replies: thread.replies,
+                        turnIds: thread.turnIds,
+                        sentAt: thread.sentAt,
+                        projectId: thread.projectId,
                         title: title + " · 分支",
                         customTitle: true,
                         draft: "",
@@ -2221,7 +2225,7 @@ function App() {
                   return;
                 setManaging(true);
                 try {
-                  await window.desktop.deleteThread(thread.id);
+                  await window.desktop.deleteProject({ projectId: thread.id, confirmDeleteProject: true });
                   removeAuditionNotes(thread.id);
                   changeThread(thread, "delete");
                 } catch (e) {
