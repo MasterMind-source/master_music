@@ -59,6 +59,8 @@ export type Compaction = {
   calibration?: unknown;
   recentIntents: string[];
   recentErrors: unknown[];
+  recentIntentIds?: (string | null)[];
+  recentErrorIds?: (string | null)[];
   count: number;
   lastCompactedAt: number;
 };
@@ -668,20 +670,13 @@ function boundDiagnostic(value: unknown, budget: number): unknown {
 }
 
 // Local billing counters are never part of the provider payload.
-export function withoutUsage(messages: readonly HistoryMessage[]) {
+export function withoutUsage<T extends { role: string; usage?: unknown }>(messages: readonly T[]) {
   return messages.map(({ usage, ...message }) => message);
 }
 
 export function estimateTokens(value: unknown, previous?: ReplayHistory): number {
   if (Array.isArray(value) && value[0]?.role === "user") {
     value = withoutUsage(priorHistoryForRequest(value, previous?.lastProtocol ?? undefined));
-  } else if (value && typeof value === "object" && "compaction" in value &&
-      "messages" in value && Array.isArray(value.messages)) {
-    // Manual compact has no live packet or target model. Replay the retained
-    // history in its original protocols, with snapshots counted only once.
-    const { messages, turnSnapshots, compaction, ...rest } = value as Pick<ChatHistory, "messages" | "compaction" | "turnSnapshots">;
-    const replay = sanitizeMessagesForRequest(messages, undefined, previous?.lastProtocol ?? undefined, { ...previous, turnSnapshots });
-    value = { ...rest, compaction: compaction && compactionForRequest(compaction), messages: withoutUsage(replay) };
   }
   const text =
     typeof value === "string" ? value : (JSON.stringify(value) ?? "");
@@ -753,6 +748,23 @@ export function canCompactHistory(
   return estimateTokens(priorHistoryForRequest(turns.slice(0, cut).flat()).map(message => message.content)) > overheadTokens;
 }
 
+function archivedEntries<T>(values: T[] = [], ids: (string | null)[] = []) {
+  // Legacy summaries copied still-active messages into these lists and recorded no source IDs.
+  // The previous prose remains available, but the lists are rebuilt from identified archives.
+  const entries = new Map<string | HistoryMessage | symbol, T>();
+  if (values.length === ids.length)
+    ids.forEach((id, index) => entries.set(id ?? Symbol(), values[index]));
+  return entries;
+}
+
+function latestArchivedEntries<T>(entries: Map<string | HistoryMessage | symbol, T>) {
+  const latest = [...entries].slice(-8);
+  return {
+    values: latest.map(([, value]) => value),
+    ids: latest.map(([id]) => typeof id === "string" ? id : null),
+  };
+}
+
 export async function compactHistory(
   messages: HistoryMessage[],
   previous: Compaction | null,
@@ -764,30 +776,36 @@ export async function compactHistory(
   const turns = splitTurns(messages);
   const cut = compactionBoundary(turns, keep);
   if (!cut) return { messages, compaction: previous };
-  const older = turns.slice(0, cut);
-  const intent = (turn: HistoryMessage[]) => turn.filter(m => m.role === "user").map(user =>
-    messageText(user).slice(0, 480) + (user.selection ? "（当时选区 " + JSON.stringify(user.selection) + "）" : "")
-  ).join("\n用户更正：");
-  const intents = older.map(intent);
-  const recentIntents = [
-    ...(previous?.recentIntents ?? []),
-    ...intents,
-    ...turns.slice(cut).map(intent),
-  ].slice(-8);
-  const errors = messages
-    .filter((message) => message.role === "toolResult" && message.isError)
-    .slice(-8)
-    .map((message) => {
-      try {
-        return boundDiagnostic(
-          diagnostics(JSON.parse(messageText(message), historicalField)),
-          650,
-        );
-      } catch {
-        return messageText(message).slice(0, 400);
+  const intentEntries = archivedEntries(previous?.recentIntents, previous?.recentIntentIds);
+  const errorEntries = archivedEntries(previous?.recentErrors, previous?.recentErrorIds);
+  const intents: string[][] = [];
+  const older = turns.slice(0, cut).map(turn => {
+    const turnId = turn[0].turnId;
+    const newIntents: string[] = [];
+    intents.push(newIntents);
+    return turn.filter(message => {
+      if (message.role === "user") {
+        const id = turnId ? JSON.stringify([turnId, message.correction ?? null]) : message;
+        if (intentEntries.has(id)) return false;
+        const text = messageText(message).slice(0, 480) +
+          (message.selection ? "（当时选区 " + JSON.stringify(message.selection) + "）" : "");
+        intentEntries.set(id, text);
+        newIntents.push(text);
+      } else if (message.role === "toolResult" && message.isError) {
+        const id = turnId && message.toolCallId ? JSON.stringify([turnId, message.toolCallId]) : message;
+        if (errorEntries.has(id)) return false;
+        const text = messageText(message);
+        try {
+          errorEntries.set(id, boundDiagnostic(diagnostics(JSON.parse(text, historicalField)), 650));
+        } catch {
+          errorEntries.set(id, text.slice(0, 400));
+        }
       }
+      return true;
     });
-  const recentErrors = [...(previous?.recentErrors ?? []), ...errors].slice(-8);
+  });
+  const recentIntents = latestArchivedEntries(intentEntries);
+  const recentErrors = latestArchivedEntries(errorEntries);
   // Keep the opening brief and newest corrections when a block exceeds its share.
   const bounded = (text: string, limit: number) => {
     if (text.length <= limit) return text;
@@ -797,7 +815,7 @@ export async function compactHistory(
     return head + "\n…\n" + tail;
   };
   const prior = bounded(historicalSummary(previous?.summary ?? ""), 1500);
-  const userNotes = intents.map((text, i) => `用户[${i + 1}] ${text}`);
+  const userNotes = intents.map((notes, i) => notes.length ? `用户[${i + 1}] ${notes.join("\n用户更正：")}` : "");
   const outcomes = older.map((turn, index) => {
     const n = index + 1;
     const outcome = turn
@@ -836,7 +854,7 @@ export async function compactHistory(
   });
   const source = [
     prior && `上次摘要\n${prior}`,
-    bounded(userNotes.join("\n"), 2200),
+    bounded(userNotes.filter(Boolean).join("\n"), 2200),
     bounded(outcomes.filter(Boolean).join("\n"), 2700),
   ].filter(Boolean).join("\n\n");
   let summary: string | undefined;
@@ -865,8 +883,10 @@ export async function compactHistory(
       anchor: anchors.invariants,
       lockedScopes: anchors.lockedScopes,
       calibration: anchors.calibration,
-      recentIntents,
-      recentErrors,
+      recentIntents: recentIntents.values,
+      recentErrors: recentErrors.values,
+      recentIntentIds: recentIntents.ids,
+      recentErrorIds: recentErrors.ids,
       count: (previous?.count ?? 0) + 1,
       lastCompactedAt: Date.now(),
     },

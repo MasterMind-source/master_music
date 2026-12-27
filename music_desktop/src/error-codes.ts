@@ -42,7 +42,7 @@ const errorCodes = {
     steps: ["核对已显示的回复与工具回执，把剩余编曲需求分成更小的段落。"],
   },
   "MM-MODEL-CONTEXT-LIMIT": {
-    rawCodes: ["context_length_exceeded"],
+    rawCodes: ["context_length_exceeded", "context_window_exceeded"],
     title: "模型输入超过上限",
     summary: "本次请求超出模型上下文窗口。",
     steps: ["精简输入，缩小音轨或小节范围，必要时压缩上下文或选择上下文更长的模型。"],

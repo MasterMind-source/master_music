@@ -285,7 +285,7 @@ test("folding and summaries retain complete recent tool turns plus locks, intent
   assert.deepEqual(compacted.messages, splitTurns(messages).slice(-4).flat());
   assert.deepEqual(compacted.compaction.lockedScopes, anchors.lockedScopes);
   assert.equal(compacted.compaction.anchor, anchors.invariants);
-  assert.ok(compacted.compaction.recentIntents.includes("历史意图 5"));
+  assert.deepEqual(compacted.compaction.recentIntents, ["历史意图 0", "历史意图 1", "历史意图 2"]);
   assert.ok(
     compacted.compaction.recentErrors.some(
       (error) => error.error_code === "stale_expected_revision",
@@ -300,6 +300,33 @@ test("folding and summaries retain complete recent tool turns plus locks, intent
     async () => "模型摘要",
   );
   assert.equal(assisted.compaction.summary, "模型摘要");
+});
+
+test("folding and summaries absorb only newly archived intent and error identities", async () => {
+  const { compactHistory, splitTurns } = await contextManager();
+  const failed = (turnId, code = "conflict") => [
+    { ...user("检查乐段"), turnId },
+    assistant(call("check")),
+    tool("check", { error_code: code }, true),
+    assistant(block("收到")),
+  ];
+  const first = failed("first");
+  first.splice(1, 0, { ...user("检查乐段"), correction: 1 });
+  first.splice(-1, 0, structuredClone(first.at(-2)));
+  const second = failed("second");
+  const retained = [...failed("third", "still_active"), ...historyTurns(2)];
+  const initial = await compactHistory([...first, ...second, ...retained], null, anchors, 4);
+  assert.deepEqual(initial.compaction.recentIntents, ["检查乐段", "检查乐段"]);
+  assert.deepEqual(initial.compaction.recentErrors, [{ error_code: "conflict" }]);
+  assert.deepEqual(initial.messages, [...second, ...retained]);
+
+  const again = await compactHistory(
+    [...structuredClone(first), ...initial.messages],
+    JSON.parse(JSON.stringify(initial.compaction)), anchors, 3,
+  );
+  assert.deepEqual(again.messages, splitTurns(retained).flat());
+  assert.deepEqual(again.compaction.recentIntents, ["检查乐段", "检查乐段", "检查乐段"]);
+  assert.deepEqual(again.compaction.recentErrors, [{ error_code: "conflict" }, { error_code: "conflict" }]);
 });
 
 function longEarlyHistory(extraText = "") {
@@ -4879,23 +4906,32 @@ async function flashStream(messages, limits = { contextWindow: 128000, maxTokens
 
 test("manual compact estimates wire tool declarations and the succeeded program stub without changing the audit", async t => {
   const { createDesktopChat } = await import("../src/chat-service.ts");
-  const { projectOldTurns } = await import("../src/context-optimizer.ts");
-  const { emptyHistory, estimateTokens } = await contextManager();
+  const { editorAnchorBlocks, projectOldTurns, requestPrefix, requestSystemPrompt, userMessage } =
+    await import("../src/context-optimizer.ts");
+  const { emptyHistory, estimateTokens, serializeProjectSnapshot, withoutUsage } = await contextManager();
   const { v2ToolDeclarationForModel } = await import("../../music_agent_core/index.ts");
   const args = { code: "/*" + long.repeat(6) + "*/return 1" };
   const messages = [{ ...user("编曲"), turnId: "program" }, assistant(call("script", "music_program", args)),
     { ...tool("script", { status: "succeeded", revision: 1, steps: [] }), toolName: "music_program" },
-    assistant(block("完成"))];
+    assistant(block("完成")),
+    ...historyTurns(2).map((message, i) => message.role === "user" ? { ...message, turnId: "tail-" + i } : message)];
+  const prefix = [{ ...user("开场"), turnId: "opening" }, assistant(block(long.repeat(4)))];
   const root = await temp(t);
-  await save(root, "desktop-chat.json", { ...emptyHistory(), messages });
-  const chat = await createDesktopChat(root, resources, process.execPath, assert.fail,
+  const seed = { ...emptyHistory(), messages: [...prefix, ...messages] };
+  const open = root => createDesktopChat(root, resources, process.execPath, assert.fail,
     async () => ({ revision: 1 }), async () => anchors);
+  await save(root, "desktop-chat.json", seed);
+  const chat = await open(root);
   t.after(() => chat.close());
   const model = await modelServer(t, res => answer(res, "收到"));
-  await chat.compact(model.config);
+  assert.match(await chat.compact(model.config), /已压缩/);
   const normal = await load(root);
-  await chat.compact({ ...model.config, mixOnly: true });
-  const mix = await load(root);
+  const mixRoot = await temp(t);
+  await save(mixRoot, "desktop-chat.json", seed);
+  const mixChat = await open(mixRoot);
+  t.after(() => mixChat.close());
+  assert.match(await mixChat.compact({ ...model.config, mixOnly: true }), /已压缩/);
+  const mix = await load(mixRoot);
   await chat.prompt("继续", model.config, () => {});
   const wire = model.requests[0].request;
   const tools = wire.tools.map(({ function: { name, description, parameters } }) => ({ name, description, parameters }));
@@ -4904,13 +4940,16 @@ test("manual compact estimates wire tool declarations and the succeeded program 
   assert.equal(Buffer.byteLength(JSON.stringify(tools.find(t => t.name === "music_mix"))), 1602);
   const projected = projectOldTurns({ messages }).messages;
   assert.deepEqual(projected[1].content[0].arguments, stub);
-  const expected = tools => estimateTokens({
-    compaction: null, anchors, tools, messages: projected, turnSnapshots: normal.turnSnapshots,
-  }) + tools.length * 12;
-  assert.equal(normal.lastUsage.estimatedTokens, expected(tools));
+  const expected = (history, declarations, mixOnly = false) => estimateTokens(withoutUsage([
+    ...requestPrefix({ role: "system", content: requestSystemPrompt(mixOnly), toolsAdded: declarations, timestamp: 0 },
+      projected, history.compaction, model.config.modelId, "openai-completions", history),
+    userMessage(serializeProjectSnapshot({ revision: 1 })),
+    userMessage(["本轮指令（来自编辑器）", ...editorAnchorBlocks(anchors)].join("\n")),
+  ])) + declarations.length * 12;
+  assert.equal(normal.lastUsage.estimatedTokens, expected(normal, tools));
   const mixTools = tools.filter(t => ["music_inspect", "music_mix", "music_batch", "music_skill"].includes(t.name))
     .map(t => t.name === "music_mix" ? v2ToolDeclarationForModel(t.name) : t);
-  assert.equal(mix.lastUsage.estimatedTokens, expected(mixTools));
+  assert.equal(mix.lastUsage.estimatedTokens, expected(mix, mixTools, true));
   assert.deepEqual(normal.messages, messages);
   assert.deepEqual(mix.messages, messages);
 });
@@ -5031,7 +5070,7 @@ test("manual compact honors minKeep=4 and archives only the prefix before the fa
   const { createDesktopChat } = await import("../src/chat-service.ts");
   const { emptyHistory } = await contextManager();
   const { projectOldTurns } = await import("../src/context-optimizer.ts");
-  const prefix = [{ ...user("开场"), turnId: "opening" }, assistant(block("收到"))];
+  const prefix = [{ ...user("开场"), turnId: "opening" }, assistant(block(long))];
   const protectedTurns = [...batchHistory(), ...historyTurns(3)];
   protectedTurns[2].isError = true;
   protectedTurns.forEach((m, i) => { if (m.role === "user") m.turnId ??= "turn-" + i; });
@@ -5048,6 +5087,60 @@ test("manual compact honors minKeep=4 and archives only the prefix before the fa
   assert.deepEqual(saved.archivedMessages, prefix);
   assert.deepEqual(saved.messages, protectedTurns);
   assert.equal(saved.compaction.count, 1);
+});
+
+test("manual compact preserves the saved transcript and previous summary when there is no net saving", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const { emptyHistory } = await contextManager();
+  const previous = { summary: "旧摘要", count: 2, lastCompactedAt: 1, anchor: anchors.invariants,
+    lockedScopes: anchors.lockedScopes, recentIntents: ["开场"], recentIntentIds: ['["archived",null]'],
+    recentErrors: [], recentErrorIds: [] };
+  const prefix = [{ ...user("音".repeat(460)), turnId: "opening" }, assistant(block("收到"))];
+  const messages = [...prefix, ...historyTurns(3)].map((message, i) =>
+    message.role === "user" && !message.turnId ? { ...message, turnId: "tail-" + i } : message);
+  const root = await temp(t);
+  await save(root, "desktop-chat.json", {
+    ...emptyHistory(), messages, compaction: previous, archivedMessages: [{ ...user("开场"), turnId: "archived" }],
+  });
+  const chat = await createDesktopChat(root, resources, process.execPath, assert.fail,
+    async () => ({ revision: 1 }), async () => anchors);
+  t.after(() => chat.close());
+  const file = path.join(root, "desktop-chat.json");
+  const before = await readFile(file, "utf8");
+  assert.match(await chat.compact(), /无法减少.*已保留原有对话和摘要/);
+  assert.equal(await readFile(file, "utf8"), before);
+});
+
+test("manual compact counts score and batch evidence before accepting a summary", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const { compactHistory: draftSummary, emptyHistory } = await contextManager();
+  const { compactHistory, estimatedRequestTokens, projectOldTurns, requestPrefix } = await import("../src/context-optimizer.ts");
+  const batch = batchHistory();
+  batch[0].content = "音".repeat(145);
+  batch[2].content = [block(JSON.stringify({ status: "succeeded", revision: 11, completed_step_indexes: [0],
+    score_ref: { revision: 11, window: { start_bar: 0, end_bar: 4 } },
+    steps: [{ index: 0, status: "succeeded", clip_id: "clip", track_id: "lead" }],
+  }))];
+  const seed = { ...emptyHistory(), messages: [...batch, ...historyTurns(3).map((message, i) =>
+    message.role === "user" ? { ...message, turnId: "tail-" + i } : message)] };
+  const { messages, minKeep } = projectOldTurns(seed);
+  assert.equal(minKeep, 0);
+  assert.equal(messages[1].content[0].arguments.historical_summary, true);
+  const projectedSize = (messages, summary) => estimatedRequestTokens(requestPrefix(
+    { role: "system", content: "工程编辑", timestamp: 0 }, messages, summary, "", "openai-completions", seed));
+  const draft = await draftSummary(messages, null, anchors, 3);
+  const candidate = await compactHistory(messages, null, anchors, 3);
+  assert.match(candidate.compaction.summary, /总谱窗口记录[\s\S]*批次回执/);
+  assert.ok(projectedSize(draft.messages, draft.compaction) < projectedSize(messages, null));
+  assert.ok(projectedSize(candidate.messages, candidate.compaction) >= projectedSize(messages, null));
+
+  const root = await temp(t);
+  await save(root, "desktop-chat.json", seed);
+  const chat = await createDesktopChat(root, resources, process.execPath, assert.fail,
+    async () => ({ revision: 11 }), async () => anchors);
+  t.after(() => chat.close());
+  assert.match(await chat.compact(), /无法减少/);
+  assert.deepEqual(await load(root), seed);
 });
 
 test("B2 evaluates 85% once and folds oldest results toward 70% without touching the audit", async () => {
@@ -5077,8 +5170,8 @@ test("B2 evaluates 85% once and folds oldest results toward 70% without touching
 });
 
 test("B2 rejects a summary with no net saving and does not retry it on a tool follow-up", async () => {
-  // The first intent is also repeated in recentIntents, so even a short
-  // generated summary plus its wrapper would enlarge this prefix.
+  // The archived intent and summary wrapper together would enlarge this prefix,
+  // even with a short model-generated summary.
   const history = [user("音".repeat(460)), assistant(block("好")), user("继续"), assistant(block("音".repeat(13500)))];
   const { current, request, sent, wrapped } = await flashStream(history, { contextWindow: 32000, maxTokens: 16000 });
   assert.equal((await request()).stopReason, "stop");
@@ -5281,6 +5374,7 @@ test("B2 old batch projection never changes active or archived audit messages", 
   let task;
   const root = await temp(t, () => task?.close());
   const batch = batchHistory();
+  batch.at(-1).content = [block(long)];
   await save(root, "desktop-chat.json", [...batch, ...historyTurns(3)]);
   task = await (await runtime()).openTask(root, resources, process.execPath);
   const model = await modelServer(t, res => answer(res, "收到"));

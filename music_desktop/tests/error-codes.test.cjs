@@ -12,6 +12,7 @@ test("each registered error has a unified code and Chinese troubleshooting guida
     ["model_idle_timeout", "MM-MODEL-STREAM"],
     ["model_output_limit", "MM-MODEL-OUTPUT-LIMIT"],
     ["context_length_exceeded", "MM-MODEL-CONTEXT-LIMIT"],
+    ["context_window_exceeded", "MM-MODEL-CONTEXT-LIMIT"],
     ["http_503", "MM-MODEL-SERVICE"],
     ["http_404", "MM-MODEL-REQUEST"],
     ["engine_exit", "MM-ENGINE-UNAVAILABLE"],
@@ -44,6 +45,37 @@ test("each registered error has a unified code and Chinese troubleshooting guida
     assert.match(error.summary, /\p{Script=Han}/u);
     assert.ok(error.steps.length > 0);
     for (const step of error.steps) assert.match(step, /\p{Script=Han}/u);
+  }
+});
+
+test("HTTP 400 preserves the provider context_window_exceeded code through the Pi worker", async () => {
+  const { createRequestStream } = await import("../src/pi-worker.mjs");
+  const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-completions");
+  const { emptyHistory } = await import("../src/context-manager.ts");
+  const limits = { contextWindow: 128000, maxTokens: 4096 };
+  const model = { id: "test", provider: "desktop", api: "openai-completions", baseUrl: "http://127.0.0.1/v1",
+    input: ["text"], reasoning: false, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, ...limits };
+  for (const [providerCode, expectedRawCode, unifiedCode] of [
+    ["context_window_exceeded", "context_window_exceeded", "MM-MODEL-CONTEXT-LIMIT"],
+    ["invalid_request_error", "http_400", "MM-MODEL-REQUEST"],
+  ]) {
+    const worker = createRequestStream(streamSimple, {
+      config: { modelId: model.id, baseUrl: model.baseUrl }, history: emptyHistory(),
+      state: { revision: 1 }, manualEdits: [], anchors: { invariants: "", lockedScopes: [] },
+    }, limits);
+    const result = await worker.streamFn(model, {
+      messages: [
+        { role: "system", content: "test", timestamp: 0 },
+        { role: "user", content: "检查工程", timestamp: 1 },
+      ],
+    }, {
+      apiKey: "fixture",
+      fetch: async () => Response.json({ error: { code: providerCode, message: "Request rejected" } }, { status: 400 }),
+    }).result();
+    assert.equal(result.stopReason, "error");
+    const failure = worker.terminal().failure;
+    assert.equal(failure.code, expectedRawCode);
+    assert.equal(describeError(failure).code, unifiedCode);
   }
 });
 

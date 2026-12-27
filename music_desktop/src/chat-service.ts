@@ -15,11 +15,11 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { mkdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
+import { createInitialSystemMessage } from "@earendil-works/pi-ai";
 import {
   contextUsage,
   writableChatLimits, inputBreakdown,
   emptyHistory,
-  estimateTokens,
   loadChatHistory,
   manualEditPrefix,
   normalizeProtocol,
@@ -28,6 +28,7 @@ import {
   reconcileTurnSnapshots,
   repairHistory,
   resolveModelLimits,
+  serializeProjectSnapshot,
   slimToolResponse,
   writeJsonAtomic,
   type ChatConfig,
@@ -36,7 +37,10 @@ import {
   type ContextAnchors,
   type HistoryMessage,
 } from "./context-manager.ts";
-import { archivePrefix, batchSteps, compactBatchReceipt, compactHistory, historyForWorker, projectOldTurns, taskTool } from "./context-optimizer.ts";
+import {
+  archivePrefix, batchSteps, compactBatchReceipt, compactHistory, editorAnchorBlocks, estimatedRequestTokens,
+  historyForWorker, projectOldTurns, requestPrefix, requestSystemPrompt, taskTool, userMessage as requestUserMessage,
+} from "./context-optimizer.ts";
 import { matchesRecovery, matchesRequest, requestDigest, sameSelection, verifySource, writesCovered } from "./chat-settlement.ts";
 import type { RecoveryOrigin, RecoverySource } from "./desktop-types.ts";
 import { threadPaths } from "./thread-store.ts";
@@ -2398,35 +2402,39 @@ export async function createDesktopChat(
       const anchors = await getAnchors();
       const worker = historyForWorker(history);
       const { messages: projected, minKeep } = projectOldTurns(worker);
-      const keep = Math.max(3, minKeep);
-      // Archive and persist the original messages. Projection preserves their
-      // indexes, so the same suffix supplies the UI estimate without stubs on disk.
-      const result = await compactHistory(history.messages, history.compaction, anchors, keep);
-      const limits = resolveModelLimits(
-        config?.modelId ?? history.lastModelId ?? "",
-        config?.protocol ?? history.lastProtocol ?? undefined,
-        config,
-      );
-      const next = { ...history, ...archivePrefix(history, result.messages), ...result };
-      reconcileTurnSnapshots(next);
+      const result = await compactHistory(projected, history.compaction, anchors, Math.max(3, minKeep));
+      if (result.compaction === history.compaction) return "近期对话仍在保留范围内。";
+
+      const modelId = config?.modelId ?? history.lastModelId ?? "";
+      const protocol = normalizeProtocol(config ? config.protocol : history.lastProtocol ?? undefined);
+      const limits = resolveModelLimits(modelId, protocol, config);
       const declarations = (config?.mixOnly ? refinementTools(true) : normalTools(config?.ptc))
         .map(tool => taskTool(tool, config?.mixOnly ? "detailed" : "minimal"));
-      const lastUsage = contextUsage(
-        estimateTokens({
-          ...result,
-          messages: projected.slice(history.messages.length - result.messages.length),
-          turnSnapshots: next.turnSnapshots,
-          anchors,
-          tools: declarations,
-        }, worker) + declarations.length * 12,
-        limits,
-        result.compaction,
-      );
-      const compacted = result.compaction !== history.compaction;
-      await commit({ ...next, lastUsage });
-      return compacted
-        ? "已压缩上下文，保留近期对话、恢复记录和工程约束。"
-        : "近期对话仍在保留范围内。";
+      const system = createInitialSystemMessage(requestSystemPrompt(config?.mixOnly), declarations)!;
+      const { manualEditSync, ...state } = await snapshot();
+      const manualEdits = manualEditPrefix(manualEditSync?.edits ?? getManualEdits?.(state.revision) ?? [], limits);
+      const note = manualEditSync?.resync?.note;
+      const director = note && anchors.director ? note + "\n" + anchors.director : note ?? anchors.director;
+      // There is no live user turn. Use the current editor snapshot and directives on both sides.
+      const tail = [
+        requestUserMessage(serializeProjectSnapshot(manualEdits.length ? { ...state, manualEdits } : state, config?.mixOnly)),
+        requestUserMessage(["本轮指令（来自编辑器）", ...editorAnchorBlocks({ ...anchors, director })].join("\n")),
+      ];
+      const estimate = (messages: HistoryMessage[], summary: ChatHistory["compaction"]) => estimatedRequestTokens([
+        ...requestPrefix(system, messages, summary, modelId, protocol, worker),
+        ...tail,
+      ]);
+      const before = estimate(projected, history.compaction);
+      const after = estimate(result.messages, result.compaction);
+      if (after >= before) return "压缩无法减少预计上下文用量，已保留原有对话和摘要。";
+
+      // Projection keeps the audit indexes, so only persist and archive the original messages.
+      const messages = history.messages.slice(projected.length - result.messages.length);
+      const next = { ...history, ...archivePrefix(history, messages), messages, compaction: result.compaction,
+        lastUsage: contextUsage(after, limits, result.compaction) };
+      reconcileTurnSnapshots(next);
+      await commit(next);
+      return "已压缩上下文，保留近期对话、恢复记录和工程约束。";
     } finally {
       maintenance = false;
     }
