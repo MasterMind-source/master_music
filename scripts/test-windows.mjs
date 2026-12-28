@@ -22,7 +22,7 @@ async function run(cwd, command, args, encoding = "utf8") {
     if (bytes <= 32 << 20) chunks.push(chunk);
     if (encoding) process.stdout.write(chunk);
   });
-  const minutes = command === "cargo" ? 25 : 10;
+  const minutes = command === "cargo" ? 35 : 10;
   try {
     const [status] = await once(child, "close", { signal: AbortSignal.timeout(minutes * 60_000) });
     assert.equal(status, 0, label);

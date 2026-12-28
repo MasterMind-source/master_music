@@ -2220,7 +2220,7 @@ header span,
   box-shadow: var(--shadow-lg);
 }
 
-.studio:has(> :is(.sound-browser, .reference-setup, .mixer-panel)) .arranger-empty {
+.studio-content:has(> :is(.sound-browser, .reference-setup, .mixer-panel)) .arranger-empty {
   display: none;
 }
 
@@ -3146,11 +3146,12 @@ header span,
 .vocal-record-footer { padding-block-start: 2px; }
 .vocal-record-error { margin: 0; padding: 7px 9px; overflow-wrap: anywhere; }
 @media (max-height: 700px) {
-  .studio:has(> :is(.sound-browser, .reference-setup, .mixer-panel)) .arranger {
+  .studio-content:has(> :is(.sound-browser, .reference-setup, .mixer-panel)) .arranger {
     padding: 5px 8px;
     gap: 5px;
   }
-  .studio:has(> :is(.sound-browser, .reference-setup, .mixer-panel)) .bar:not(:has(.transport-popover)) {
+  .studio-content:has(> :is(.sound-browser, .reference-setup, .mixer-panel)) .bar:not(:has(.transport-popover)) {
+    flex-wrap: nowrap;
     max-height: 94px;
     overflow: auto;
   }

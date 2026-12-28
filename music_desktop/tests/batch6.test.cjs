@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const { existsSync } = require("node:fs");
 const path = require("node:path");
-const { tmpdir } = require("node:os");
+const tempDirectory = require("./fixtures/temp-directory.cjs");
 const { createServer } = require("node:http");
 const { once } = require("node:events");
 const { execFileSync } = require("node:child_process");
@@ -101,7 +101,7 @@ function signalPeak(data) {
 }
 async function fixture(t, long, hot = false) {
   const { openTask } = await import("../build/runtime/session.mjs");
-  const parent = await fs.mkdtemp(path.join(tmpdir(), "batch6-"));
+  const parent = await tempDirectory("batch6-");
   const root = path.join(parent, randomUUID());
   const project = path.join(root, "projects/song/project.mproj.json");
   const memory = path.join(root, "music_invariants.json");
@@ -412,7 +412,7 @@ test("late progress and commit callbacks cannot resurrect a cancelled lease", as
 async function projectIpc(t) {
   const Module = require("node:module");
   const { pathToFileURL } = require("node:url");
-  const profile = await fs.mkdtemp(path.join(tmpdir(), "listen-ipc-"));
+  const profile = await tempDirectory("listen-ipc-");
   const ui = path.join(runtime, "index.html");
   const handlers = new Map(), events = [];
   const sender = {
@@ -793,7 +793,8 @@ test("Desktop IPC: disk-authoritative threads, isolated deletion and a settled m
   const pcm = Buffer.alloc(4800);
   pcm.writeInt16LE(1000, 0);
   await fs.writeFile(sourceAudio, Buffer.concat([monoWaveHeader(24000, pcm.length / 2), pcm]));
-  await call(id, "dropAudioSample", null, 0, source.revision, [sourceAudio]);
+  const imported = await call(id, "dropAudioSample", null, 0, source.revision, [sourceAudio]);
+  assert.ok(imported, "dropAudioSample failed to import source.wav");
   const second = await call(id, "createThread", "编曲记录");
   const secondId = second.activeThreadId;
   assert.equal(second.threads.length, 2);

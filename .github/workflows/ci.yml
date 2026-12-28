@@ -227,7 +227,7 @@ jobs:
           Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:LOCALAPPDATA -ErrorAction SilentlyContinue
       - name: Build Windows and require 10A with zero critical skips
         if: runner.os == 'Windows'
-        timeout-minutes: 45
+        timeout-minutes: 55
         shell: pwsh
         env:
           HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2

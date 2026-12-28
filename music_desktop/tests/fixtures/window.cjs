@@ -3477,6 +3477,8 @@ app.once("browser-window-created", (_event, win) => {
           layout.visibleBottom > layout.visibleTop && layout.visibleBottom <= layout.dockTop + 1 && layout.timelineHit,
           JSON.stringify(layout));
       };
+      // At compact widths the empty prompt is already hidden even without a dock.
+      assert.equal(await js("getComputedStyle(document.querySelector('.arranger-empty')).display"), "none");
       await checkDockLayout();
       const collapseDock = "document.querySelector('[aria-label=折叠音色库][aria-expanded=true]')";
       const expandDock = "document.querySelector('[aria-label=展开音色库][aria-expanded=false]')";
