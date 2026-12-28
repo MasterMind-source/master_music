@@ -102,6 +102,7 @@ export type SyncState = {
   invariants?: MusicInvariantsView;
   contextUsage?: ContextUsage;
   lastCommittedTurnId?: string;
+  recoveryTurnId?: string;
   lastTurnOutcome?: TurnOutcome;
 };
 

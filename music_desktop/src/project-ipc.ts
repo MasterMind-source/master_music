@@ -640,12 +640,14 @@ export function installProjects(
   micGrants?: MicGrantManager,
 ) {
   const folders = projectFolders(app.getPath("userData"));
-  const workspace = createThreadStore(folders, () => false);
+  const lease = async (file: string) => (await runtimeSession()).storageLease(file, resources());
+  const workspace = createThreadStore(folders, () => false, lease);
+  let unavailable = new Set<string>();
   async function withStoredProject<T>(id: string, work: (store: typeof workspace, root: string) => Promise<T>) {
     const root = await folders.directory(id);
     const { withProjectStorage } = await runtimeSession();
     return await withProjectStorage(root, resources(), (ownsProject: () => boolean) =>
-      work(createThreadStore(folders, key => key === id && ownsProject()), root)) as T;
+      work(createThreadStore(folders, key => key === id && ownsProject(), lease), root)) as T;
   }
   async function readProjectManifest(id: string, legacy?: SavedTask, groupId?: string) {
     return workspace.readManifest(id).catch(async error => {
@@ -749,7 +751,7 @@ export function installProjects(
   function editWorkspaceProject<T>(id: string, work: (store: typeof workspace) => Promise<T>) {
     const entry = sessions.get(id);
     // The project queue keeps this session resident and its writer lease held.
-    return entry ? work(createThreadStore(folders, key => key === id && sessions.get(id) === entry))
+    return entry ? work(createThreadStore(folders, key => key === id && sessions.get(id) === entry, lease))
       : withStoredProject(id, work);
   }
   const queues = new Map<string, Promise<void>>();
@@ -2186,8 +2188,10 @@ export function installProjects(
       getItem: (key: string) => String(legacy[key === "music-workspace" ? "workspace" : "tasks"] ?? ""),
       setItem() {},
     } : undefined;
-    return workspace.rebuildWorkspace(cache, (id, task, groupId) =>
+    const result = await workspace.rebuildWorkspace(cache, (id, task, groupId) =>
       enqueue(id, () => readProjectManifest(id, task, groupId)));
+    unavailable = new Set(result.unavailable);
+    return result;
   });
 
   function requireSettledSession(id: string) {
@@ -2291,6 +2295,7 @@ export function installProjects(
     const scope = typeof threadId === "string" ? threadId : undefined;
     if (closing) throw Error("窗口已关闭");
     if (op === "refineStates") return Object.fromEntries(results);
+    if (unavailable.has(id)) throw Error("作品暂不可用，请重新连接目录后重试。");
     if (deleting.has(id) || settling.has(id) || deleted.has(id)) throw Error("会话已关闭");
     // A later return to the same project/thread cannot revive a token or
     // publish a proposal from a turn that finished in the background.

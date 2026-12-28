@@ -1,5 +1,5 @@
 import { blueprintEntries, vocalRetuneOption, type BlueprintDraft, type CreationMode, type ModelPick, type StyleFeature, type TurnPreferences, type VocalTask } from "./composer-options.ts";
-import type { Group, Project, StyleGuidance, StyleRequest, StyleSkeletonDraft, ThreadWorkspace } from "./desktop-types";
+import type { Group, Project, StyleGuidance, StyleRequest, StyleSkeletonDraft, ThreadWorkspace, VocalRetuneCard } from "./desktop-types";
 import type { resolveReplyStyle } from "./reply-styles";
 import type { ChatFailure, EditorSelection, ThreadHistoryMarkers } from "./sync-types";
 import type { Activity } from "./turn-activity";
@@ -56,6 +56,13 @@ export type ThreadState = Omit<Task, "id" | "projectId" | "title" | "customTitle
   "projectName" | "archived" | "pinned" | "queue"> & ThreadHistoryMarkers & { queue: QueuedMessage[] };
 export type ThreadDraftState = Omit<ThreadState, keyof ThreadHistoryMarkers>;
 export const defaultGroup: Group = { id: "default", title: "我的音乐" };
+
+// The child turn owns the transaction. Only the proposal has a transcript row.
+export function vocalCardForTurn(cards: Record<string, VocalRetuneCard> | undefined,
+  projectId: string, threadId: string, turnId: string) {
+  return Object.values(cards ?? {}).find(card => card.projectId === projectId && card.ownerThreadId === threadId &&
+    (card.proposalTurnId ?? card.turnId) === turnId);
+}
 
 export function recoveredQueue(items: QueuedMessage[] = []) {
   return items.map(item => ({

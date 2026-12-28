@@ -53,6 +53,7 @@ export type RecoveryConfirmation = RecoverySource & RecoveryVerification;
 export type ProjectAddress = string | { projectId: string; threadId: string };
 export type DeleteProjectRequest = { projectId: string; confirmDeleteProject: true };
 export type ThreadWorkspace = {
+  unavailable: string[];
   groups: Group[];
   projects: ThreadManifest[];
   activeProjectId?: string;
@@ -1187,6 +1188,7 @@ export type VocalRetuneTarget = Pick<VocalRetuneReceipt, "track_id" | "region_id
 };
 export type VocalRetuneCard = VocalCandidateBinding & Partial<CandidateOwner> & {
   turnId: string;
+  proposalTurnId?: string;
   baseRevision: number;
   receipts: VocalRetuneReceipt[];
   targets: VocalRetuneTarget[];

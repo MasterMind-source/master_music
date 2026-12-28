@@ -131,7 +131,7 @@ function turnGuidance(message) {
         : []),
     ...(readOnly ? ["本轮仅提供建议。只查询工程状态，不写入、不调用外部服务、不提出宿主执行请求。"] : []),
     ...(message.hostActions && !readOnly ? [
-      '需要用户授权的操作仅可在最终回复中单独输出一个 JSON 对象，例如 {"hostAction":{"kind":"restyle","params":{"styleId":"jazz"}}}。不加引号或代码围栏，不声称已执行。禁止用工具或程序代为交付文件。',
+      '需要用户授权的操作仅可在最终回复中单独输出一个 JSON 对象，例如 {"hostAction":{"kind":"restyle","params":{"styleId":"jazz_swing"}}}。不加引号或代码围栏，不声称已执行。禁止用工具或程序代为交付文件。',
       "可提议 reference(operation=pick/list/get/save，后两者需 assetId)、style(operation=list/get/blueprint/arranger_list/arranger_get，单项需 id)、blend(styleIds)、transcribe(可选 assetId)、restyle(styleId)、optimizeMix(隔离候选，可选 targetTrackIds)、vocalRetune(trackId,regionId)、exportVocalBundle(deliverables,vocalTrackIds，可选 masterTrimDb,tailSeconds)。不提供路径或授权参数。",
     ] : []),
     xml("reply_style", resolveReplyStyle(style)),

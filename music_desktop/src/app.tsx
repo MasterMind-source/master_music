@@ -32,7 +32,7 @@ import { Markdown } from "./markdown";
 import { ActivityDetails, restoreActivity, type Activity } from "./turn-activity";
 import {
   currentGuidance, styleRequestFor, styleSkeletonForReply, styleSkeletonSections, styleSkeletonText, canRestoreBlueprint, migrateBlueprint, restoreBlueprint, settleBlueprint, vocalRetuneDraft,
-  byLastAccess, cacheWorkspace, defaultGroup, recoveredQueue,
+  byLastAccess, cacheWorkspace, defaultGroup, recoveredQueue, vocalCardForTurn,
   type BlueprintSubmission, type QueuedMessage, type Task as ThreadTask,
 } from "./workspace-task";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
@@ -145,7 +145,7 @@ function HostActionCard({ card, tracks, canConfirm, onSettle, onFollowUp, onRefe
 
 type Task = ThreadTask & { lastAccessedAt: number; sealedRecovery?: boolean };
 type ProjectEntry = Project & { activeThreadId: string };
-type Workspace = { groups: Group[]; projects: ProjectEntry[]; tasks: Task[]; active: string };
+type Workspace = { unavailable: string[]; groups: Group[]; projects: ProjectEntry[]; tasks: Task[]; active: string };
 
 function threadLabel(task: Task) {
   return conversationLabel(task.title, task.messages[0], task.customTitle) ?? "新对话";
@@ -243,8 +243,9 @@ function vocalCandidateError(error: unknown) {
   return message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/u, "");
 }
 
-function VocalRetuneComparison({ taskId, card, summary, blocked, onOpen }: {
-  taskId: string;
+function VocalRetuneComparison({ projectId, threadId, card, summary, blocked, onOpen }: {
+  projectId: string;
+  threadId: string;
   card: VocalRetuneCard;
   summary?: Summary;
   blocked: boolean;
@@ -275,9 +276,9 @@ function VocalRetuneComparison({ taskId, card, summary, blocked, onOpen }: {
     const request = { txn_id, candidate_revision, start_samples, end_samples,
       ...(!fullMix && { track_ids: [track_id] }) };
     void (async () => {
-      const retuned = await preview(taskId, { ...request, bypass_vocal_edit: false });
+      const retuned = await preview({ projectId, threadId }, { ...request, bypass_vocal_edit: false });
       if (!active) return;
-      const original = await preview(taskId, { ...request, bypass_vocal_edit: true });
+      const original = await preview({ projectId, threadId }, { ...request, bypass_vocal_edit: true });
       if (!active) return;
       if (original.start_samples !== retuned.start_samples || original.end_samples !== retuned.end_samples ||
           original.sample_rate !== retuned.sample_rate || original.preview_generation !== retuned.preview_generation)
@@ -285,7 +286,7 @@ function VocalRetuneComparison({ taskId, card, summary, blocked, onOpen }: {
       setPair({ original, retuned });
     })().catch(error => { if (active) setPreviewError(vocalCandidateError(error)); });
     return () => { active = false; };
-  }, [attempt, candidate_revision, end_samples, fullMix, pending, preview, start_samples, taskId, track_id, txn_id]);
+  }, [attempt, candidate_revision, end_samples, fullMix, pending, preview, start_samples, projectId, threadId, track_id, txn_id]);
   useLayoutEffect(() => {
     const original = originalPlayer.current;
     const retuned = retunedPlayer.current;
@@ -322,8 +323,8 @@ function VocalRetuneComparison({ taskId, card, summary, blocked, onOpen }: {
     pause();
     const binding = { txn_id, candidate_revision };
     try {
-      if (next === "apply") await window.desktop.applyVocalCandidate(taskId, binding);
-      else await window.desktop.discardVocalCandidate(taskId, binding);
+      if (next === "apply") await window.desktop.applyVocalCandidate({ projectId, threadId }, binding);
+      else await window.desktop.discardVocalCandidate({ projectId, threadId }, binding);
     } catch (error) {
       setActionError(vocalCandidateError(error));
     } finally {
@@ -1533,7 +1534,9 @@ function App({ initial }: { initial: Workspace }) {
   function recoverySource(index: number): RecoverySource | undefined {
     const request = task.messages[index];
     const turnId = task.turnIds?.[index];
-    if (!request || !turnId || index !== (task.messages.length - 1) && turnId !== sync?.lastCommittedTurnId) return;
+    if (!request || !turnId) return;
+    if (sync?.recoveryTurnId ? turnId !== sync.recoveryTurnId :
+        index !== task.messages.length - 1 && turnId !== sync?.lastCommittedTurnId) return;
     return { threadId: task.id, turnId, request, selection: task.selections?.[index] };
   }
   function removeQueued(id: string, key: string, recover = false) {
@@ -2062,6 +2065,17 @@ function App({ initial }: { initial: Workspace }) {
       if (fallback) await openManifest(fallback);
     });
   }
+  function retryUnavailable() {
+    void manage(async () => {
+      const stored = await window.desktop.listWorkspace();
+      setWorkspace(w => {
+        let next = { ...w, unavailable: stored.unavailable };
+        for (const manifest of stored.projects)
+          if (w.unavailable.includes(manifest.project.id)) next = mergeManifest(next, manifest);
+        return next;
+      });
+    });
+  }
   function forkProject(entry: ProjectEntry) {
     void manage(async () => {
       for (const thread of tasks.filter(t => t.projectId === entry.id)) await persistThread(thread);
@@ -2387,6 +2401,8 @@ function App({ initial }: { initial: Workspace }) {
               onClick={() => { nameProject(""); projectDialog.current?.showModal(); }}><Icon name="plus" size={15}/></button>
           </div>
           <div className="project-list">
+            {!!workspace.unavailable.length && <button type="button" className="open-example" disabled={locked}
+              onClick={retryUnavailable}>{workspace.unavailable.length} 个作品暂不可用 · 重新连接后重试</button>}
             {window.desktop.showOfflineExample && <button type="button" className="open-example" disabled={locked}
               onClick={() => void openProject(true)} title="新建独立副本并试听《潮汐来信》">
               <Icon name="sound"/>打开离线示例工程</button>}
@@ -2524,7 +2540,7 @@ function App({ initial }: { initial: Workspace }) {
               const live = i === activeIndex && activeStartedAt !== undefined;
               const turnId = task.turnIds?.[i];
               const hasHostCard = !!currentHostCard && turnId === currentHostCard.proposal.turnId;
-              const vocalCard = turnId ? vocalCards[task.id]?.[turnId] : undefined;
+              const vocalCard = turnId ? vocalCardForTurn(vocalCards[task.id], task.projectId, task.id, turnId) : undefined;
               const turnActivity = live ? activeActivity : task.activity?.[i];
               const recovery = recoverySource(i);
               const settledReply = task.replies?.[i] !== undefined || task.paused?.[i] || task.interrupted?.[i] || task.failures?.[i];
@@ -2613,7 +2629,7 @@ function App({ initial }: { initial: Workspace }) {
                         {!live && !!task.replies?.[i] && !hasHostCard && <Markdown text={task.replies[i]} />}
                       </div>
                       {!live && vocalCard && <VocalRetuneComparison key={vocalCard.txn_id}
-                        taskId={task.projectId} card={vocalCard} summary={activeSummary} blocked={blocked || locked}
+                        projectId={task.projectId} threadId={task.id} card={vocalCard} summary={activeSummary} blocked={blocked || locked}
                         onOpen={openVocalCandidateEditor} />}
                       {!live && turnActivity?.projectResult && (() => {
                         const result = turnActivity.projectResult;
@@ -3248,7 +3264,7 @@ async function loadWorkspace(): Promise<Workspace> {
     selected = await window.desktop.initWorkspaceProject(crypto.randomUUID(), defaultGroup.id);
     manifests = [...manifests, selected];
   }
-  let workspace: Workspace = { groups: stored.groups, projects: [], tasks: [], active: selected.activeThreadId };
+  let workspace: Workspace = { unavailable: stored.unavailable ?? [], groups: stored.groups, projects: [], tasks: [], active: selected.activeThreadId };
   for (const manifest of manifests) workspace = mergeManifest(workspace, manifest);
   return workspace;
 }
@@ -3256,9 +3272,14 @@ async function loadWorkspace(): Promise<Workspace> {
 function DesktopApp() {
   const [workspace, setWorkspace] = useState<Workspace>();
   const [error, setError] = useState("");
-  useEffect(() => { void loadWorkspace().then(setWorkspace, e => setError(String(e))); }, []);
+  function load() {
+    setError("");
+    void loadWorkspace().then(setWorkspace, e => setError(String(e)));
+  }
+  useEffect(load, []);
   return workspace ? <App initial={workspace}/> :
-    <main className="desktop-shell"><p role={error ? "alert" : "status"}>{error || "正在打开工作区…"}</p></main>;
+    <main className="desktop-shell"><p role={error ? "alert" : "status"}>{error || "正在打开工作区…"}</p>
+      {error && <button onClick={load}>重试打开工作区</button>}</main>;
 }
 
 createRoot(document.getElementById("root")!).render(<DesktopApp />);

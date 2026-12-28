@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash, randomUUID } = require("node:crypto");
-const { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } = require("node:fs/promises");
+const { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { dirname, join } = require("node:path");
 
@@ -26,7 +26,8 @@ async function setup(t) {
   const root = await folders.directory(id);
   await mkdir(root, { recursive: true });
   let clock = 100;
-  const open = (guard = () => true) => createThreadStore(folders, guard, () => clock);
+  const { writerLease } = await import("../../music_agent_core/index.ts");
+  const open = (guard = () => true) => createThreadStore(folders, guard, writerLease, () => clock);
   return { profile, folders, root, id, open, store: open(), tick: time => { clock = time; },
     paths: key => threadPaths(root, key), file: join(root, "threads", "manifest.json") };
 }
@@ -134,10 +135,15 @@ test("ownership refusal, competing writers and damaged manifests cannot initiali
   const { id, root, open, store, file } = await setup(t);
   await assert.rejects(open(() => false).migrateProject(id), /exclusive_required/);
   assert.deepEqual(await readdir(root), []);
-  await mkdir(root + ".threads.lock");
-  await assert.rejects(store.migrateProject(id), /thread_store_busy/);
-  await absent(file);
-  await rm(root + ".threads.lock", { recursive: true });
+  const { writerLease } = await import("../../music_agent_core/index.ts");
+  const lock = root + ".threads.lock";
+  await mkdir(lock);
+  const holder = await writerLease(join(lock, "writer"));
+  try {
+    await assert.rejects(store.migrateProject(id), /thread_store_busy/);
+    await absent(file);
+    assert.ok(holder.active());
+  } finally { await holder.close(); }
   const m = await store.migrateProject(id);
   for (const invalid of [{ ...m, version: 2 }, { ...m, threads: [] },
     { ...m, threads: [{ ...m.threads[0], threadId: "../.." }] }]) {
@@ -148,6 +154,28 @@ test("ownership refusal, competing writers and damaged manifests cannot initiali
   await rm(file);
   await assert.rejects(store.rebuildWorkspace(), /invalid_thread_manifest/);
   await absent(file);
+});
+
+test("empty legacy locks and a crashed catalog writer do not strand the workspace", async t => {
+  const { store, root, folders, id } = await setup(t);
+  const { spawn } = require("node:child_process");
+  const { once } = require("node:events");
+  const lock = folders.groupsFile + ".lock";
+  await mkdir(root + ".threads.lock");
+  await mkdir(lock);
+  const worker = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { writerLease } from "../music_agent_core/index.ts";
+    await writerLease(process.argv[1]);
+    process.send("ready");
+  `, join(lock, "writer")], { cwd: dirname(__dirname), stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  t.after(() => worker.kill());
+  const exit = once(worker, "exit");
+  const [ready] = await Promise.race([once(worker, "message"), exit]);
+  assert.equal(ready, "ready");
+  await assert.rejects(store.rebuildWorkspace(), /thread_store_busy/);
+  worker.kill("SIGKILL");
+  await exit;
+  assert.equal((await store.rebuildWorkspace()).activeProjectId, id);
 });
 
 test("thread CRUD isolates history, drafts and cursors, persists visits, and preserves stable ties", async t => {
@@ -337,6 +365,39 @@ test("native folder registration survives cross-group classification, storage lo
   assert.equal(await folders.folderOf(other), undefined);
   assert.equal(await readFile(backup, "utf8"), "safe");
   assert.deepEqual((await open().rebuildWorkspace()).projects.map(m => m.project.id), [id]);
+});
+
+test("an offline registration isolates migration and retains its draft through a cache replacement", async t => {
+  const { folders, profile, id, store, open } = await setup(t);
+  const external = join(profile, "移动盘");
+  await mkdir(external);
+  const folder = await folders.register(external);
+  const other = randomUUID();
+  await folders.attach(folder.id, other);
+  const root = await folders.directory(other);
+  await mkdir(root);
+  await rename(external, external + "-offline");
+  const cache = storage({ "music-workspace": JSON.stringify({
+    projects: [folder], tasks: [task(other, folder.id)], active: other,
+  }) });
+  const workspace = await store.rebuildWorkspace(cache);
+  assert.equal(workspace.activeProjectId, id);
+  assert.deepEqual(workspace.unavailable, [other]);
+  await store.switchThread(id, workspace.projects[0].activeThreadId);
+  await assert.rejects(store.deleteProject(other, { confirmProjectId: other }));
+  assert.equal(await folders.folderOf(other), folder.id);
+  await absent(join(profile, "tasks", other));
+  await store.saveGroup({ id: "new", title: "新分组" });
+  await rename(external + "-offline", external);
+  const receipt = join(root, "desktop-chat-pending.json");
+  await writeFile(receipt, "{");
+  assert.deepEqual((await open().rebuildWorkspace()).unavailable, [other]);
+  assert.equal(await readFile(receipt, "utf8"), "{");
+  await rm(receipt);
+  const restored = await open().rebuildWorkspace();
+  assert.deepEqual(restored.unavailable, []);
+  assert.equal(restored.projects.find(m => m.project.id === other).threads[0].state.draft, "未发送");
+  assert.equal((await json(folders.groupsFile)).pending, undefined);
 });
 
 test("cold discovery recovers a registered external project without either cache key", async t => {

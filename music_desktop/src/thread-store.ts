@@ -47,19 +47,28 @@ async function json(file: string) {
   catch (cause) { throw Error("unreadable_json: " + basename(file), { cause }); }
 }
 
-async function locked<T>(lock: string, run: () => Promise<T>) {
+type AcquireLease = (file: string) => Promise<{ close(): Promise<void> }>;
+
+async function locked<T>(acquire: AcquireLease, lock: string, run: () => Promise<T>) {
+  // Reuse empty legacy directories under Main's single-instance / project
+  // ownership. Never unlink a lease inode: the kernel releases it on EOF.
+  await mkdir(lock, { recursive: true, mode: 0o700 });
+  const file = join(lock, "writer");
+  if (!(await lstat(lock)).isDirectory() || (await stat(file))?.isFile() === false)
+    throw Error("invalid_thread_lock");
+  let lease;
   for (let attempt = 0; ; attempt++) {
     try {
-      await mkdir(lock, { mode: 0o700 });
+      lease = await acquire(file);
       break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (attempt === 4) throw Error("thread_store_busy");
+    } catch (cause) {
+      if (!(cause instanceof Error) || cause.message !== "task owner lease unavailable") throw cause;
+      if (attempt === 4) throw Error("thread_store_busy", { cause });
       await delay(10 * (attempt + 1));
     }
   }
   try { return await run(); }
-  finally { await rmdir(lock); }
+  finally { await lease.close(); }
 }
 
 // Match projectTransactions' canonical digest. It alone settles/removes this
@@ -209,14 +218,14 @@ type ProjectFolders = ReturnType<typeof projectFolders>;
 type Exclusive = (projectId: string) => boolean | Promise<boolean>;
 
 // The caller holds project ownership for the duration of each write. The
-// short-lived directory lock also excludes other store instances on disk.
-export function createThreadStore(folders: ProjectFolders, exclusive: Exclusive, now = Date.now) {
+// short-lived writer lease also excludes other store instances on disk.
+export function createThreadStore(folders: ProjectFolders, exclusive: Exclusive, acquire: AcquireLease, now = Date.now) {
   async function write<T>(id: string, operation: (root: string) => Promise<T>, create = false) {
     if (!isProjectId(id) || !await exclusive(id)) throw Error("project_exclusive_required");
     const root = await folders.directory(id);
     if (create) await mkdir(root, { recursive: true, mode: 0o700 });
     if (!(await stat(root))?.isDirectory()) throw Error("invalid_project_directory");
-    return locked(root + ".threads.lock", () => operation(root));
+    return locked(acquire, root + ".threads.lock", () => operation(root));
   }
 
   async function readManifest(id: string) {
@@ -290,59 +299,75 @@ export function createThreadStore(folders: ProjectFolders, exclusive: Exclusive,
     });
   }
 
-  async function groups(): Promise<Group[] | undefined> {
+  async function groups(): Promise<{ groups: Group[]; pending?: SavedTask[] } | undefined> {
     const catalog = await json(folders.groupsFile);
     if (catalog === undefined) return;
     if (catalog?.version !== 1 || !Array.isArray(catalog.groups) ||
+        (catalog.pending !== undefined && (!Array.isArray(catalog.pending) ||
+          !catalog.pending.every((task: SavedTask) => isProjectId(task?.id)))) ||
         !catalog.groups.every((g: Group) => nonempty(g?.id) && nonempty(g.title)) ||
         !catalog.groups.some((g: Group) => g.id === defaultGroup.id))
       throw Error("invalid_workspace_groups");
-    return catalog.groups;
+    return catalog;
   }
 
-  async function saveGroups(next: Group[]) {
-    await writeJsonAtomic(folders.groupsFile, { version: 1, groups: next });
+  async function saveGroups(next: Group[], pending?: SavedTask[]) {
+    await writeJsonAtomic(folders.groupsFile, { version: 1, groups: next, ...(pending?.length && { pending }) });
     return next;
   }
 
   async function deleteGroup(groupId: string) {
     if (groupId === defaultGroup.id) throw Error("default_group_required");
-    return locked(folders.groupsFile + ".lock", async () => {
+    return locked(acquire, folders.groupsFile + ".lock", async () => {
       const current = await groups();
       if (!current) throw Error("workspace_not_initialized");
-      return saveGroups(current.filter(g => g.id !== groupId));
+      return saveGroups(current.groups.filter(g => g.id !== groupId), current.pending);
     });
   }
 
   async function saveGroup(group: Group) {
-    return locked(folders.groupsFile + ".lock", async () => {
-      const current = await groups() ?? [defaultGroup];
+    return locked(acquire, folders.groupsFile + ".lock", async () => {
+      const { groups: current, pending } = await groups() ?? { groups: [defaultGroup] };
       return saveGroups(current.some(g => g.id === group.id)
-        ? current.map(g => g.id === group.id ? group : g) : [...current, group]);
+        ? current.map(g => g.id === group.id ? group : g) : [...current, group], pending);
     });
   }
 
   async function rebuildWorkspace(cache?: WorkspaceCache, migrate = migrateProject): Promise<ThreadWorkspace> {
     const cached = readWorkspaceCache(cache);
     await mkdir(dirname(folders.groupsFile), { recursive: true, mode: 0o700 });
-    return locked(folders.groupsFile + ".lock", async () => {
+    return locked(acquire, folders.groupsFile + ".lock", async () => {
       const catalog = await groups();
-      const index = new Map((catalog ?? [defaultGroup, ...cached.groups]).map(g => [g.id, g]));
+      const index = new Map((catalog?.groups ?? [defaultGroup, ...cached.groups]).map(g => [g.id, g]));
       const discovered = new Map((await folders.discover()).map(p => [p.id, p]));
       const ids = new Set(discovered.keys());
       // The durable catalog closes the legacy import window, even if writing
       // the new cache fails. A stale task cannot resurrect a deleted project.
       const legacy = new Map<string, SavedTask>();
-      if (!catalog) for (const task of cached.tasks) {
+      for (const task of catalog ? catalog.pending ?? [] : cached.tasks) {
         if (!isProjectId(task.id)) continue;
         legacy.set(task.id, task);
         ids.add(task.id);
       }
       const projects: ThreadManifest[] = [];
+      const unavailable: string[] = [];
+      let localError: unknown;
       for (const id of [...ids].sort()) {
         const location = discovered.get(id);
-        const stored = location && await read(location.root);
-        const m = stored ?? await migrate(id, legacy.get(id), location?.folderId);
+        if (location?.unavailable || (catalog && !location)) {
+          unavailable.push(id);
+          continue;
+        }
+        let m: ThreadManifest;
+        try {
+          const stored = location && await read(location.root);
+          m = stored ?? await migrate(id, legacy.get(id), location?.folderId);
+        } catch (error) {
+          if (!location?.folderId) localError ??= error;
+          unavailable.push(id);
+          continue;
+        }
+        legacy.delete(id);
         if (!index.has(m.project.groupId)) {
           if (!catalog) index.set(m.project.groupId, { id: m.project.groupId, title: location?.title || "未命名分组" });
           else m.project.groupId = defaultGroup.id;
@@ -351,12 +376,17 @@ export function createThreadStore(folders: ProjectFolders, exclusive: Exclusive,
         m.threads = byLastAccess(m.threads);
         projects.push(m);
       }
+      if (!projects.length && localError) throw localError;
       projects.sort((a, b) => b.threads[0].lastAccessedAt - a.threads[0].lastAccessedAt);
-      const all = catalog ?? await saveGroups([...index.values()]);
+      // Publish unresolved legacy drafts atomically with the catalog before the
+      // renderer replaces its cache. Retry only these IDs, never stale cache data.
+      const all = catalog?.groups ?? [...index.values()];
+      if (!catalog || legacy.size !== (catalog.pending?.length ?? 0))
+        await saveGroups(all, [...legacy.values()]);
       const recent = projects.find(m => !m.project.archived);
       const active = recent?.threads[0].lastAccessedAt ? recent
         : projects.find(m => m.project.id === cached.active && !m.project.archived) ?? recent;
-      const workspace = { groups: all, projects, activeProjectId: active?.project.id };
+      const workspace = { groups: all, projects, activeProjectId: active?.project.id, unavailable };
       cacheWorkspace(workspace, cache);
       return workspace;
     });

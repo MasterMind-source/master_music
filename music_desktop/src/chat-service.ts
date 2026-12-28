@@ -43,7 +43,7 @@ import {
   archivePrefix, batchSteps, compactBatchReceipt, compactHistory, editorAnchorBlocks, estimatedRequestTokens,
   historyForWorker, projectOldTurns, requestPrefix, requestSystemPrompt, taskTool, userMessage as requestUserMessage,
 } from "./context-optimizer.ts";
-import { matchesRecovery, matchesRequest, requestDigest, sameSelection, verifySource, writesCovered } from "./chat-settlement.ts";
+import { matchesRecovery, matchesRequest, pendingExportKeys, requestDigest, sameSelection, verifySource, writesCovered } from "./chat-settlement.ts";
 import type { RecoveryOrigin, RecoverySource } from "./desktop-types.ts";
 import { threadPaths } from "./thread-store.ts";
 import type { ChatToolEvent, ChatReply, VocalCandidateBinding, VocalRetuneCard, VocalRetuneReceipt, VocalRetuneTarget } from "./desktop-types.ts";
@@ -124,7 +124,7 @@ type ChatOptions = {
   budgetLimits?: ExecutionBudgetLimits;
   creationMode?: CreationMode;
   vocalTask?: VocalTask;
-  vocalTarget?: { trackId: string; regionId: string; revision: number; generation: string };
+  vocalTarget?: { proposalTurnId?: string; trackId: string; regionId: string; revision: number; generation: string };
   readOnly?: boolean;
   selection?: EditorSelection;
   turnId?: string;
@@ -851,11 +851,18 @@ export async function createDesktopChat(
     try { await rm(receiptFile, { force: true }); }
     catch { chatBlocked = "上轮操作已保存，但无法清理临时记录。请检查工程目录权限后重新打开任务。"; }
   }
+  // A version rollback, context reset or replacement receipt can discard replay
+  // keys, but none of them confirms what happened to files outside the project.
+  function retainPendingExports(next: EditChatHistory) {
+    const keys = pendingExportKeys(history);
+    if (keys.length) next.pendingExports = [...new Set([...keys, ...pendingExportKeys(next)])];
+  }
   async function flushPending() {
     if (!pendingSave) return;
     const next = pendingSave;
     reconcileTurnSnapshots(next);
     next.messages = budgetScoreMessages(next.messages);
+    retainPendingExports(next);
     await writeJsonAtomic(file, next);
     history = next;
     pendingSave = undefined;
@@ -938,6 +945,7 @@ export async function createDesktopChat(
       pendingSaveTurnId: pendingSave?.lastCommittedTurnId ?? undefined,
       contextUsage: liveUsage ?? history.lastUsage ?? undefined,
       lastCommittedTurnId: history.lastCommittedTurnId ?? undefined,
+      recoveryTurnId: history.ptcRecovery?.turnId,
       lastTurnOutcome: history.lastTurnOutcome,
       vocalCandidate,
     };
@@ -1030,6 +1038,7 @@ export async function createDesktopChat(
   async function commit(next: EditChatHistory) {
     if (history.sealedRecovery) throw Error("recovery_sealed");
     next.messages = budgetScoreMessages(next.messages);
+    retainPendingExports(next);
     await writeJsonAtomic(file, next);
     history = next;
     liveUsage = undefined;
@@ -1359,6 +1368,7 @@ export async function createDesktopChat(
         }
         if (turn.vocalTxn === txn_id && vocalProject.active(txn_id, candidate_revision))
           turn.vocalCard = { ...(threadId && { projectId: path.basename(root), ownerThreadId: threadId }),
+            ...(options.vocalTarget?.proposalTurnId && { proposalTurnId: options.vocalTarget.proposalTurnId }),
             turnId: turn.id, baseRevision: initialSnapshot!.revision,
             txn_id, candidate_revision, receipts, targets: [...targets.values()], state: "pending" };
       } catch (error) {
@@ -1651,7 +1661,7 @@ export async function createDesktopChat(
       };
       function dispatchedBefore(keys: ReadonlySet<string>, name: string, args: Record<string, unknown>, revision: number) {
         const key = dispatchKey(name, args, revision);
-        return hasWriteFingerprint(keys, key, name, args) ||
+        return history.pendingExports?.includes(key) || hasWriteFingerprint(keys, key, name, args) ||
           (isWavExport(name, args) && keys.has(wavExportFingerprint(args, revision))) ||
           keys.has(writeFingerprint(name, revisionScoped(name, args) ? { ...args, saving_revision: revision } : args));
       }
@@ -2464,7 +2474,7 @@ export async function createDesktopChat(
       await publishEditCursor();
       const ids = Object.keys(history.turnOutcomes ?? {});
       if (history.lastCommittedTurnId) ids.push(history.lastCommittedTurnId);
-      if (ids.length || history.interruptedWrite || history.lastAckedEditSeq) await commit({
+      if (ids.length || history.interruptedWrite || history.lastAckedEditSeq || pendingExportKeys(history).length) await commit({
         ...emptyHistory(), lastAckedEditSeq: history.lastAckedEditSeq,
         ...(history.manualEditCursor && { manualEditCursor: history.manualEditCursor }),
         interruptedWrite: history.interruptedWrite, ptcRecovery: history.ptcRecovery,

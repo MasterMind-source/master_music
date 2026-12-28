@@ -145,7 +145,8 @@ test("count pruning advances past an archived thread and reopening it resyncs fr
   const f = await fixture(t);
   const { createThreadStore } = await import("../src/thread-store.ts");
   const { projectFolders } = await import("../src/project-folders.ts");
-  const store = createThreadStore(projectFolders(f.base), id => id === f.id);
+  const { storageLease } = await import("../build/runtime/session.mjs");
+  const store = createThreadStore(projectFolders(f.base), id => id === f.id, file => storageLease(file, runtime));
   await save(f.log, legacy(128, 0));
   let task = await f.open();
   const laggingId = (await task.listThreads())[0].threadId;

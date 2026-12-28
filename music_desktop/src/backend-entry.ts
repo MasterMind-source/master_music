@@ -14,7 +14,7 @@ import { mixCategories, mixAlignment, objectiveAudit, mixerSnapshot, mixChanges,
 import { projectError, projectTransactions, type VocalPreviewPublisher } from "./candidate-project.ts";
 import { isProjectId, projectFolders } from "./project-folders.ts";
 import { createThreadStore, threadPaths } from "./thread-store.ts";
-import { continuationJournal, finishContinuation, requireSettledHistory, sameSelection, stageContinuation, verifyDisk } from "./chat-settlement.ts";
+import { continuationJournal, finishContinuation, pendingExportKeys, requireSettledHistory, sameSelection, stageContinuation, verifyDisk } from "./chat-settlement.ts";
 import type { ChatToolEvent, ThreadManifest, RecoverySource, RecoveryConfirmation, RecoveryVerification } from "./desktop-types.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { bindOperation, desktopLedger, type AgentCall, type Binding } from "./desktop-ledger.ts";
@@ -55,7 +55,7 @@ import {
 } from "../../music_agent_core/index.ts";
 import { checkedVocalBundleRequest, checkSlash, type HostActionBinding, type HostActionExecutor } from "./host-action-bridge.ts";
 import { createDesktopChat, refineWithAgent, type ManualEditCursor, type ManualEditSync } from "./chat-service.ts";
-import { emptyHistory, freezeAssetSummary, readJson, reconcileTurnSnapshots, repairHistory, writeJsonAtomic, type ChatConfig, type ChatHistory, type PendingEdits } from "./context-manager.ts";
+import { assetLabel, emptyHistory, freezeAssetSummary, readJson, reconcileTurnSnapshots, repairHistory, writeJsonAtomic, type ChatConfig, type ChatHistory, type PendingEdits } from "./context-manager.ts";
 import type { EditorSelection, LockScopeInput, ManualEdit, ProjectResultSnapshot, TurnOutcome, VelocityEditResult } from "./sync-types.ts";
 import { constants, writeFileSync, rmSync, existsSync } from "node:fs";
 import {
@@ -192,10 +192,14 @@ type ProjectSession = Awaited<ReturnType<typeof openProject>>;
 type ProjectSlot = { root: string; opening: Promise<ProjectSession>; closing?: Promise<void> };
 const projects = new Map<string, ProjectSlot>();
 
-function projectStorageLease(root: string, resources: string) {
+export function storageLease(file: string, resources: string) {
   const binary = process.platform === "linux" ? undefined
     : join(resources, process.platform === "win32" ? "music-engine.exe" : "music-engine");
-  return writerLease(join(root, "desktop.events.json.lock"), binary);
+  return writerLease(file, binary);
+}
+
+function projectStorageLease(root: string, resources: string) {
+  return storageLease(join(root, "desktop.events.json.lock"), resources);
 }
 
 export async function withProjectStorage<T>(root: string, resources: string, work: (ownsProject: () => boolean) => Promise<T>) {
@@ -235,7 +239,7 @@ async function assertDiskSettled(root: string, manifest?: ThreadManifest) {
     if (Array.isArray(history)) continue;
     if (history?.schemaVersion !== 2 || !Array.isArray(history.messages)) throw Error("invalid_desktop_chat_history");
     const interrupted = history.interruptedWrite?.turnId ?? history.lastCommittedTurnId;
-    if (history.ptcRecovery?.pendingExports?.length ||
+    if (pendingExportKeys(history).length ||
         ((history.interruptedWrite || history.lastTurnOutcome?.writeState === "uncertain" ||
           history.lastTurnOutcome?.failure?.code === "write_interrupted") &&
           (!interrupted || history.reconciledTurnId !== interrupted)))
@@ -291,7 +295,7 @@ async function openProject(root: string, resources: string, runtime: string, own
       if (id !== taskId) throw Error("project_id_mismatch");
       return root;
     },
-  }, id => id === taskId && ownsProject()) : undefined;
+  }, id => id === taskId && ownsProject(), file => storageLease(file, resources)) : undefined;
   if (requireSettled) {
     const stored = threads && await threads.readManifest(taskId).catch(error => {
       if (error.message !== "thread_manifest_missing") throw error;
@@ -2625,7 +2629,7 @@ async function openProject(root: string, resources: string, runtime: string, own
             model.config, () => {}, undefined, undefined, {
               turnId, signal, vocalTask: "vocal-retune",
               selection: { track_id: trackId, region_id: regionId, revision: binding.revision },
-              vocalTarget: { trackId, regionId, revision: binding.revision, generation: binding.generation },
+              vocalTarget: { proposalTurnId: binding.turnId, trackId, regionId, revision: binding.revision, generation: binding.generation },
             }));
           const card = currentChat().syncState().vocalCandidate;
           if (card?.turnId === turnId && card.state === "pending")
@@ -2815,6 +2819,17 @@ async function openProject(root: string, resources: string, runtime: string, own
     async chat(...args: Parameters<Chat["prompt"]>) {
       const chat = currentChat();
       checkChatText(args[0]);
+      // Only the active preview can be saved. Resolve its inventory label in Main
+      // before the bridge hashes the action, without rewriting the model transcript.
+      const propose = args[5]?.onHostAction;
+      if (propose) args[5] = { ...args[5], onHostAction(proposal) {
+        const { action } = proposal;
+        const preview = references.activeSource()?.preview;
+        if (preview && action.kind === "reference" && "assetId" in action.params &&
+            action.params.assetId === assetLabel("reference", preview).id)
+          action.params.assetId = preview.id;
+        propose(proposal);
+      } };
       const report = captureTelemetry?.();
       if (!report) return chat.prompt.apply({ getSyncState, timeline: ledger.timeline }, args);
       const modelFamily = normalizeModelFamily(args[1].modelId);

@@ -78,12 +78,22 @@ function requireKnownWrites(state: ChatSettlement, threadId: string, projectId: 
   }
 }
 
+export function pendingExportKeys(history: ChatHistory) {
+  const keys = new Set<string>();
+  for (const list of [history.pendingExports, history.ptcRecovery?.pendingExports]) {
+    if (list === undefined) continue;
+    if (!Array.isArray(list) || list.some(key => typeof key !== "string" || !key))
+      throw Error("recovery_export_pending");
+    for (const key of list) keys.add(key);
+  }
+  return [...keys];
+}
+
 export function requireSettledHistory(history: ChatHistory, threadId: string, projectId: string) {
+  if (pendingExportKeys(history).length) throw Error("recovery_export_pending");
   if (history.sealedRecovery) return;
   if (history.interruptedWrite) throw Error("recovery_write_unknown");
   const record = history.ptcRecovery;
-  if (record?.pendingExports !== undefined && (!Array.isArray(record.pendingExports) || record.pendingExports.length))
-    throw Error("recovery_export_pending");
   if (record && (!Array.isArray(record.writes) || !record.writes.length ||
       record.writes.some(key => typeof key !== "string" || !key) ||
       !Array.isArray(record.receipts) || !record.receipts.length || !writesCovered(record) ||
@@ -102,9 +112,12 @@ export function requireSettledHistory(history: ChatHistory, threadId: string, pr
 export function verifySource(history: ChatHistory, threadId: string, source: RecoverySource, projectId: string) {
   if (history.sealedRecovery) throw Error("recovery_sealed");
   requireSettledHistory(history, threadId, projectId);
-  const outcome = history.lastTurnOutcome;
+  // A no-write turn advances the transcript, but cannot claim an older write.
+  const origin = history.ptcRecovery?.turnId ?? history.lastCommittedTurnId;
+  const outcome = origin === history.lastCommittedTurnId ? history.lastTurnOutcome :
+    origin && history.lastTurnOutcome?.writeState === "none" ? history.turnOutcomes?.[origin] : undefined;
   if (!outcome || !["failed", "aborted"].includes(outcome.status) ||
-      history.lastCommittedTurnId !== source.turnId || !matchesRequest(history, threadId, source) ||
+      origin !== source.turnId || !matchesRequest(history, threadId, source) ||
       (history.ptcRecovery && !matchesRecovery(history, threadId, source)))
     throw Error("recovery_source_mismatch");
   if (outcome.writeState === "none" && !history.ptcRecovery && !outcome.writeReceipts?.some(r => r.status === "confirmed")) return;

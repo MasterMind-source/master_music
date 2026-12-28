@@ -85,6 +85,8 @@ export type ChatHistory = {
   // Empty failures have no replay message. Keep identity without adding model input.
   unfinishedRequest?: { turnId: string; requestDigest: string; selection?: HistoryMessage["selection"] };
   turnSnapshots?: Record<string, ProjectSnapshot>;
+  // Unverified files outlive project versions and PTC replay records.
+  pendingExports?: string[];
   ptcRecovery?: {
     threadId?: string; turnId?: string; requestDigest?: string;
     request: string;
@@ -303,7 +305,7 @@ type AssetSources = {
   delivery: { vocalBundle: boolean };
 };
 
-function assetLabel(category: string, { id, name }: AssetLabel) {
+export function assetLabel(category: string, { id, name }: AssetLabel) {
   // IDs are inventory labels, not file locators, digests, or authorization tokens.
   const opaqueId = createHash("sha256").update(category + "\0" + id).digest("hex").slice(0, 24);
   const label = typeof name === "string" && name.length <= 80

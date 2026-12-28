@@ -32,7 +32,7 @@ export function projectFolders(profile: string) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
     }
   }
-  async function directory(task: string) {
+  async function directory(task: string, createParents = true) {
     const key = await folderOf(task);
     if (key === undefined) return path.join(profile, "tasks", task);
     if (!/^folder-[a-f0-9]{64}$/.test(key)) throw Error("工程目录记录损坏");
@@ -41,7 +41,7 @@ export function projectFolders(profile: string) {
     let base = root;
     for (const part of [".master-music", "chats"]) {
       base = path.join(base, part);
-      await mkdir(base, { recursive: true, mode: 0o700 });
+      if (createParents) await mkdir(base, { recursive: true, mode: 0o700 });
       if ((await realpath(base)) !== base)
         throw Error("工程目录指向了其他位置");
     }
@@ -70,15 +70,16 @@ export function projectFolders(profile: string) {
     }
     const projects = [];
     for (const id of [...ids].sort()) {
-      const folderId = await folderOf(id);
-      const root = await directory(id);
-      const info = await lstat(root).catch(error => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      if (!info) continue;
-      if (!info.isDirectory()) throw Error("作品目录无效");
-      const title = folderId ? path.basename(path.resolve(root, "../../..")) : undefined;
-      projects.push({ id, root, folderId, title });
+      try {
+        const folderId = await folderOf(id);
+        // Discovery must not create a replacement on an unmounted volume.
+        const root = await directory(id, false);
+        if (!(await lstat(root)).isDirectory()) throw Error("作品目录无效");
+        const title = folderId ? path.basename(path.resolve(root, "../../..")) : undefined;
+        projects.push({ id, root, folderId, title });
+      } catch {
+        projects.push({ id, unavailable: true as const });
+      }
     }
     return projects;
   }

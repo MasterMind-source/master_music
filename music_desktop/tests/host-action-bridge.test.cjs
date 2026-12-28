@@ -402,7 +402,7 @@ test("confirmed style queries, blueprint and fusion reach the library through tr
 test("native reference picker reads MIDI staging, verifies SHA, saves a confirmed preview and preserves the separate skill grant", async t => {
   const midi = Buffer.from("4d546864000000060000000101e04d54726b0000000d00903c648360803c0000ff2f00", "hex");
   let file, picks = 0;
-  const { profile, root, propose, confirm, call, requests } = await ipcFixture(t, options => {
+  const { profile, root, propose, confirm, call, requests, cards } = await ipcFixture(t, options => {
     picks++;
     assert.deepEqual(options.properties, ["openFile"]);
     assert.ok(options.filters[0].extensions.includes("midi"));
@@ -421,9 +421,13 @@ test("native reference picker reads MIDI staging, verifies SHA, saves a confirme
   assert.match(preview.asset.previewId, /^[a-f0-9]{64}$/);
   assert.equal((await call("currentReference")).reading_key.split(":")[0], createHash("sha256").update(midi).digest("hex"));
   assert.ok(!(await readdir(root, { recursive: true })).some(name => name.endsWith(".mid")));
-  assert.deepEqual((await run("reference", { operation: "get", assetId: preview.asset.previewId })).asset, preview.asset);
-  assert.equal((await run("reference", { operation: "save", assetId: "a".repeat(64) })).status, "needs_input");
-  const saved = await run("reference", { operation: "save", assetId: preview.asset.previewId });
+  assert.equal((await run("reference", { operation: "save", assetId: "a".repeat(24) })).status, "needs_input");
+  const label = createHash("sha256").update("reference\0" + preview.asset.previewId).digest("hex").slice(0, 24);
+  assert.ok(JSON.stringify(requests.at(-1).messages).includes(label));
+  assert.deepEqual((await run("reference", { operation: "get", assetId: label })).asset, preview.asset);
+  const saveToken = await propose("reference", { operation: "save", assetId: label }, "保存刚才的预览");
+  assert.equal(cards.at(-1).action.params.assetId, preview.asset.previewId);
+  const saved = await confirm(saveToken);
   assert.match(saved.asset.bundleId, /^midi\./);
   const library = JSON.parse(await readFile(path.join(root, "references", "library.json"), "utf8"));
   assert.equal(library.bundles[0].manifest.source_sha256, createHash("sha256").update(midi).digest("hex"));
@@ -442,6 +446,7 @@ test("native reference picker reads MIDI staging, verifies SHA, saves a confirme
   assert.equal(requests.length, previous);
   assert.ok(!JSON.stringify(requests).includes(file));
   assert.ok(!JSON.stringify(requests).includes(grant.token));
+  assert.ok(!JSON.stringify(requests).includes(preview.asset.previewId));
 });
 
 test("audio read hands a pinned reference to transcription, and missing media reopens the picker", async t => {
@@ -743,12 +748,28 @@ test("confirmed retune restricts its target, adoption refreshes the next proposa
   assert.equal(result.status, "succeeded");
   await assert.rejects(confirm(token), /过期/);
   assert.match(JSON.stringify(requests.at(-1).messages), /vocal_target_mismatch/);
-  const { vocalCandidate: card } = await call("syncState");
+  const { vocalCandidate: card, lastCommittedTurnId } = await call("syncState");
+  const { vocalCardForTurn } = await import("../src/workspace-task.ts");
+  const { projectId, threadId, turnId } = cards.at(-1);
+  assert.notEqual(card.turnId, turnId);
+  assert.equal(card.turnId, lastCommittedTurnId);
+  const lookup = (project, thread) => vocalCardForTurn({ [card.turnId]: card }, project, thread, turnId);
+  assert.equal(lookup(projectId, threadId), card);
+  assert.equal(lookup(randomUUID(), threadId), undefined);
+  assert.equal(lookup(projectId, "other"), undefined);
   assert.equal(card.state, "pending");
   assert.equal(card.baseRevision, revision);
   assert.deepEqual(card.targets.map(r => r.region_id), [regionId]);
   assert.deepEqual(await readFile(file), before);
-  const accepted = await call("applyVocalCandidate", { txn_id: card.txn_id, candidate_revision: card.candidate_revision });
+  const scoped = (op, args) => fixture.handlers.get("desktop-project")(fixture.event, { projectId, threadId }, op, args);
+  const binding = { txn_id: card.txn_id, candidate_revision: card.candidate_revision };
+  const { start_samples, end_samples } = card.targets[0];
+  for (const bypass_vocal_edit of [false, true]) {
+    const preview = await scoped("previewVocal", { ...binding, start_samples, end_samples, track_ids: [trackId], bypass_vocal_edit });
+    assert.equal(preview.txn_id, card.txn_id);
+    assert.equal(preview.bypass_vocal_edit, bypass_vocal_edit);
+  }
+  const accepted = await scoped("applyVocalCandidate", binding);
   assert.equal(accepted.revision, revision + 1);
   const delivery = await propose("exportVocalBundle", { deliverables, vocalTrackIds: [trackId] });
   assert.equal(cards.at(-1).revision, accepted.revision);

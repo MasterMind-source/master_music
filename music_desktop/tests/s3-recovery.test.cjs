@@ -108,6 +108,54 @@ test("128k protected chain stays intact until explicit disk settlement creates a
   assert.deepEqual(await json(f.file), sealed);
 });
 
+test("configuration failure and cancellation cannot steal a prior write's recovery after restart", async t => {
+  const f = await sample(t);
+  const task = await f.start();
+  const failed = randomUUID();
+  await assert.rejects(task.chat(request, {}, () => {}, undefined, undefined, { turnId: failed }), /配置模型/);
+  const verify = async (session, later) => {
+    const state = session.getSyncState();
+    assert.equal(state.lastCommittedTurnId, later);
+    assert.equal(state.recoveryTurnId, f.source.turnId);
+    await assert.rejects(session.verifyRecoveryDisk({ ...f.source, turnId: later }), /source_mismatch/);
+    return session.verifyRecoveryDisk(f.source);
+  };
+  await verify(task, failed);
+  await f.close();
+  // Enter the chat service directly so cancellation settles inside the turn,
+  // rather than cancelling a waiter in the project queue.
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const cancelled = randomUUID();
+  const chat = await createDesktopChat(f.root, runtime, process.execPath, assert.fail, assert.fail, assert.fail,
+    undefined, undefined, undefined, undefined, undefined, undefined,
+    { threadId: f.source.threadId, beginTurn() {}, event() {} });
+  try {
+    assert.deepEqual(await chat.prompt(request, {}, () => {}, undefined, undefined,
+      { turnId: cancelled, signal: AbortSignal.abort() }), { paused: true });
+  } finally { await chat.close(); }
+  const reopened = await f.open();
+  const proof = await verify(reopened, cancelled);
+  await reopened.verifyAndContinueInNewThread({ ...f.source, ...proof });
+  assert.equal((await json(f.file)).sealedRecovery.turnId, f.source.turnId);
+});
+
+test("restoring a version drops stale programs but preserves the unknown export across restart", async t => {
+  const f = await sample(t);
+  f.history.ptcRecovery.pendingExports = ["unknown-wav"];
+  const task = await f.start();
+  const { checkpoint_id } = await task.checkpoints("save", "恢复前");
+  await task.restoreVersion(checkpoint_id, (await task.summary()).revision);
+  const stored = await json(f.file);
+  assert.equal(stored.ptcRecovery, undefined);
+  assert.deepEqual(stored.pendingExports, ["unknown-wav"]);
+  await f.close();
+  const reopened = await f.open();
+  await assert.rejects(reopened.verifyRecoveryDisk(f.source), /export_pending/);
+  await assert.rejects(reopened.saveForFork(), /pending_project_work/);
+  await reopened.resetChat();
+  await assert.rejects(reopened.saveForFork(), /pending_project_work/);
+});
+
 test("r60 cannot verify r66 and changes to disk bytes, session or project invalidate the proof", async t => {
   const { verifyDisk } = await settlement();
   const f = await sample(t);
