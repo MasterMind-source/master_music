@@ -15,7 +15,7 @@ import time
 from urllib.request import urlopen
 from zipfile import ZipFile
 
-VERSION = "0.3.3"
+VERSION = "0.4.0"
 TAG = f"v{VERSION}"
 TAG_REF = f"refs/tags/{TAG}"
 PREVIEW_SHA256 = "ca0900ffce099be910f7f135d324e2d77a04547d50b2470ac04b159450a74e34"
@@ -32,14 +32,18 @@ UPLOAD = Path("upload")
 NOTES = f"""Master Music {TAG}
 
 ### 更新亮点
-- **跨端创作额度**　桌面端、Pi 和终端界面统一采用缓存感知的双阈值。流式回复超过总输入上限时可及时中止，缓存未命中用量在回复结束时结算。
-- **长对话与大型总谱**　桌面端与 CLI/Pi 共用上下文压缩和总谱预算，完整保留受保护的工具调用组，将已完成轮次里累计占用较大的脚本参数缩成存根，谨慎折叠重复读取，并简要保留正式回复中的关键创作决策。
-- **多轮编曲与混音**　清理旧轮次中可读的推理内容时，独立保留工具错误的保护机制。检查候选混音前先验证所需条件，让后续调整更顺畅。
+
+- **一份作品，多条命名对话**　按分组整理作品。对话共享工程修订，各自保存历史、草稿和待发送队列。可派生独立作品，外置盘重新连接后可重试打开。
+- **核对磁盘后继续创作**　受保护的对话中断后，可核对已保存的工程状态，在新对话继续未完成的部分。原对话的续作权随之封存。
+- **用自然语言完成制作**　在自由创作、引导追问和仅建议之间切换。通过对话确认卡读取和保存参考预览、融合两种已学曲风、按五层配方编曲，或核对原曲骨架后保留旋律重编伴奏。
+- **试听候选并交付音频**　隔离混音支持等响 A/B，修音候选可试听后独立采纳。可导出完整母带、纯伴奏、插入前干声及含混音效果的湿声，所选文件含完整自然尾音且真峰严格低于 −0.3 dBTP。
 
 ### Release highlights
-- **Consistent session budgets**　Desktop, Pi, and the TUI share cache-aware limits. The total input guard can stop a streaming reply, while cache-miss usage is settled when the reply finishes.
-- **Long sessions and large scores**　Desktop and CLI/Pi share context compaction and score budgets. Protected tool call groups stay intact, accumulated script inputs in completed turns become short stubs, repeated reads are folded conservatively, and key decisions from final replies are retained in brief summaries.
-- **Multi-turn arranging and mixing**　Readable reasoning from earlier turns can be cleared independently of tool error protection. Preflight validation runs before candidate mix inspection so you can review and refine mixes with fewer interruptions.
+
+- **One project, multiple named conversations.** Organize projects in groups. Conversations share project revisions and keep separate histories, drafts, and send queues. Create an independent project copy or retry opening a project after reconnecting its drive.
+- **Resume after checking the saved project.** Verify the project on disk, then continue the unfinished work in a new conversation. The original conversation's recovery is sealed as part of the handoff.
+- **Request production tasks in plain language.** Choose Free Create, Guided, or Advice Only. Use confirmation cards to read and save reference previews, blend two learned styles, arrange with a five-layer recipe, or verify the song structure before rearranging the accompaniment around the original melody.
+- **Audition candidates and deliver audio.** Compare an isolated mix with the original at matched loudness, or audition a vocal tuning candidate before applying it. Export the full mix, instrumental mix, pre-insert dry vocals, and processed wet vocals. Each selected file includes natural tails and must measure strictly below −0.3 dBTP.
 
 ---
 

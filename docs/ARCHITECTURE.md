@@ -1,33 +1,34 @@
-# Master Music v0.3.3 系统架构
+# Master Music v0.4.0 系统架构
 
-桌面端的手动编辑与模型写入共用本地工程。宿主核对权限、锁和修订，引擎负责持久化并按指定修订渲染试听。操作步骤见[用户手册](USER_MANUAL.md)，模块间接口见[契约索引](../contracts/interface-index.md)。
+桌面端的手动编辑与模型写入共用本地工程。Desktop 负责文件授权、会话与写入结算，Agent Core 构造创作请求，Integration 将能力调用适配到 Rust 引擎。引擎持久化工程并按指定修订渲染。[图文手册](USER_MANUAL.md) · [契约索引](../contracts/interface-index.md)
 
 ## 五层架构
 
 ```mermaid
 flowchart TD
-    UI["1 · React 工作区 / 终端工作台"]
-    Session["2 · 会话与授权 · Electron Main / Agent Core"]
-    Plan["3 · 创作决策 · Pi worker / 技能 / PTC"]
-    Port["4 · Integration · MCP 工具与引擎适配"]
-    Engine["5 · Rust Lite · 工程、合成、DSP、持久化"]
-    UI -->|编辑或对话意图| Session
-    Session -->|模型任务| Plan
-    Plan -->|工具请求| Session
-    Session -->|经校验的手动与模型操作| Port
+    UI["桌面工作区 / 终端工作台"]
+    Host["Desktop · 会话、媒体与文件授权"]
+    Core["Agent Core · 创作决策与 V2 请求构造"]
+    Port["Integration · MCP Schema 与能力实现"]
+    Engine["Rust Lite · 工程、合成、DSP 与持久化"]
+    UI -->|手动编辑或对话| Host
+    UI -->|终端对话| Core
+    Host -->|工程快照与本轮权限| Core
+    Core -->|桌面工具提议| Host
+    Host -->|已授权的操作| Port
+    Core -->|终端 V2 调用| Port
     Port -->|JSONL| Engine
-    Engine -->|修订与产物| Port
-    Port -->|结构化回执| Session
-    Session -->|状态与试听| UI
 ```
 
-桌面与终端分别启动，共用工程能力和创作技能。桌面使用 React、TypeScript 和 Vite，由 Electron Forge 生成平台应用。随包资源包含会话服务、MCP 服务、引擎和技能。运行与打包见[桌面开发](../music_desktop/README.md)、[终端工作台](../music_agent_core/README.md)和[安装包来源](PACKAGE_SOURCES.md)。
+桌面使用 React、TypeScript 和 Vite，由 Electron Forge 生成平台应用。Electron 窗口启用沙箱和上下文隔离，preload 通过具名 IPC 连接主进程。终端与桌面共享能力协议和创作技能，各自管理交互入口。[桌面开发](../music_desktop/README.md) · [终端工作台](../music_agent_core/README.md) · [安装包来源](PACKAGE_SOURCES.md)
 
-1. **视图**　可折叠的项目侧栏集中提供工程和对话入口。聊天与编曲台按可用宽度并排，窄窗口显示一个面板。时间线、全曲概览与钢琴卷帘把工程时间映射到可见网格。滚动、缩放、选择对象与试听区间互相区分。拖动过程先显示预览，提交后用回读结果刷新。音符列表提供精确编辑入口，输入框保留文本编辑焦点。
-2. **宿主**　[窗口](../music_desktop/src/main.ts)启用沙箱和上下文隔离，关闭 Node 集成。preload 只提供具名 IPC。主进程管理文件授权、媒体、任务代际和子进程。[会话后端](../music_desktop/src/backend-entry.ts)将手势和模型工具请求绑定到实际工程。切换任务后按任务身份分离事件。手工编辑不依赖模型。
-3. **决策**　Agent Core 保存角色、段落、反馈、锁与校准。桌面 [Pi worker](../music_desktop/src/pi-worker.mjs)根据意图、模型、权限组装请求。模型可以提出修改，宿主决定是否派发。候选工程有隔离的上下文，不能用候选内的版本替代主工程版本。
-4. **能力适配**　桌面通过 stdio MCP 连接 [Integration](../music_integration/packages/mcp-server/tools.ts)。它把复合动作拆成引擎请求，完成音色能力查询、MIDI 变换、参考分析与受控产物导出。跨层只传约定的身份和数据。
-5. **执行**　[Rust 引擎](../music_engine/src/protocol/mod.rs)持有实际工程、音源绑定、撤销历史和渲染状态。模型输出具有随机性。固定工程、资源、算法和参数后，渲染按稳定的图顺序执行。
+| 边界 | 职责 |
+| --- | --- |
+| 视图 | 作品和对话导航、时间线、钢琴卷帘、人声编辑、调音台、确认与候选试听。手动拖动先显示预览，提交后用回读状态刷新。 |
+| Desktop | 维护作品会话、项目锁、修订与输出目录授权。参考工作流负责选档、校准、预览与保存，媒体交付服务负责渲染请求、验峰、清单与成套发布。[参考工作流](../music_desktop/src/reference-workflow.ts) · [人声交付服务](../music_desktop/src/vocal-delivery-service.ts) |
+| Agent Core | 管理意图、段落、反馈、锁与校准。纯 V2 请求构造器以操作、调用 ID 和结构化参数构造请求，包括预期修订与多步操作归一化。调用路由负责实际派发。[V2 请求构造](../music_agent_core/packages/pi-core/src/v2-request.ts) |
+| Integration | MCP 入口集中分发，经协议 Schema 校验参数后调用风格编排或音频交付模块。处理器依赖 Schema 和下层领域能力，入口负责组装，Schema 独立于处理器。风格编排处理参考资产、曲式与配方，音频交付处理分析、试听计量与受控导出。[协议 Schema](../music_integration/packages/mcp-server/tool-schemas.ts) · [风格编排](../music_integration/packages/mcp-server/style-arrange-handlers.ts) · [音频交付](../music_integration/packages/mcp-server/audio-delivery-handlers.ts) |
+| 引擎 | 执行时间线编辑、音源绑定、修订与撤销，按固定图顺序进行音频合成、DSP 与渲染。[Rust 引擎协议](../music_engine/src/protocol/mod.rs) |
 
 ## 工程与版本
 
@@ -39,7 +40,12 @@ flowchart TD
 | `sound_binding` | [绑定快照](../contracts/engine-integration/SOUND_V2.md)带资源摘要、目录修订、显示名、预设与通道。缺失状态在运行时核验，保存仍保留原身份。 |
 | `project_revision`、`engine_revision` | 工程与引擎分别推进。宿主用任务、会话代际、双修订与逻辑调用生成稳定 `operation_id`，在换代或发生冲突后重新读回。 |
 
-工程副本、检查点和桌面分支保留源版本。版本时间轴分页读取完整的已保存版本。历史试听使用独立的临时工程，回滚前保存当前工程为保护版本。工程文件保留重开所需信息，库的本机位置、聊天历史与内存撤销栈分别管理。跨机器交付时使用作品资料包及音源依赖清单。
+## 作品、对话与磁盘清单
+
+- **数据所有权**　分组组织作品，作品拥有工程、媒体和修订。磁盘上的作品与线程清单决定当前对话和成员关系。每条线程独立保存历史、草稿和队列。切换线程时重新读取工程头部修订，版本时间轴和回滚属于整个作品。
+- **删除和派生**　删除分组将作品移回默认分组。删除线程先更新清单再清理其记录，保留共享工程。永久删除作品须核对作品身份并结算写入，再删除工程与全部对话。派生先保存源工程并校验已结算状态，在独立目录复制工程和相关媒体，一次发布新作品。
+- **并发与重启**　宿主在写入租约下串行处理共享工程写入。进程崩溃后，系统释放原持有的租约，重启按磁盘清单与持久回执恢复。离线外置盘上的作品标为暂不可用，发现其余作品时保持独立。重新连接后显式重试，重新核对可用目录。
+- **历史版本**　历史试听使用独立工程，回滚前将当前工程保存为保护版本。跨机器交付时使用作品资料包和音源依赖清单。[磁盘线程存储](../music_desktop/src/thread-store.ts) · [作品目录发现](../music_desktop/src/project-folders.ts)
 
 ## 音频信号流
 
@@ -72,7 +78,7 @@ flowchart LR
 
 1. 跟随伴奏录音并选取一遍入轨，或导入 WAV、FLAC。原始媒体保留在本机且不可变。裁剪、滑移、片段增益、交叉淡化与音高编辑保存为工程参数，以原始采样率的采样帧定位，支持撤销。
 2. 引擎以本地经典 DSP 处理人声。降噪使用 STFT 与 Ephraim–Malah 增益估计，去齿音处理 5–9 kHz。修音用 pYIN 跟踪基频，使用 TD-PSOLA 或 WORLD 进行合成。WORLD 重合成有基频的片段，清辅音等无基频片段以原声旁路。
-3. AI 修音在隔离候选中生成可 A/B 试听的结果，通过验峰后由用户手动采纳。AI 人声与伴奏混音通过 `mixOnly` 调整电平、效果和侧链。
+3. 纯修音咨询以只读方式运行。直接修音可生成隔离候选，明确要求先确认时，宿主先核对音轨与片段，再开启隔离修音。用户试听 A/B 并请求采纳后，宿主验峰并写入。AI 混音通过 `mixOnly` 调整电平、效果和侧链，为混音提供独立的隔离候选。
 4. 交付可选完整母带、纯伴奏、插入前干声人声分轨、含混音效果的湿声人声分轨。所有选定音频渲染完整自然尾音，真峰均低于 −0.3 dBTP 后，与交付清单一并发布。
 
 ## 工具与沙箱
@@ -89,12 +95,12 @@ MCP v2 提供 **10 个顶层工具**，兼容模式提供 27 个工具。宿主�
 | `music_revise` | 范围替换、力度、微时序和控制器变换 |
 | `music_mix` | 通道、效果、自动化及复合路由 |
 | `music_audition_render` | 试听、主混音、分轨及导出 |
-| `music_analyze` | 音频、谱面、曲式及分轨审计 |
+| `music_analyze` | 音频、谱面、曲式及分轨分析 |
 | `music_batch` | 按顺序执行多步操作并逐项报告结果 |
 
-**技能。** Pi 关闭通用技能自动发现（`noSkills: true`）。[发布清单](../music_desktop/scripts/skill-resources.mjs)固定 20 份官方技能，其中 10 份参与隐式发现，10 份参考曲风显式选择。隐式目录为 **2055 B**，仅列索引。宿主本地 `music_skill` 按需加载正文，先校验摘要和字节预算，压缩后再校验。预算不够时拒绝加载，避免截断正文导致约束丢失。
+**技能。** 发布清单固定 20 份官方技能。通用创作技能参与隐式发现，参考曲风由用户显式选择。宿主通过本地 `music_skill` 按需加载正文，加载时校验摘要与字节预算。[技能清单](../music_desktop/scripts/skill-resources.mjs)
 
-**程序化工具调用（PTC）。** 本地 `music_program` 在独立 Worker 的 [QuickJS WASM 沙箱](../music_desktop/src/ptc-worker.mjs)中执行同步 JavaScript。只经 JSON 桥 `call(name, args)` 调单项工具，不能嵌套批次、访问文件、网络或 Node 全局。两个本地入口都不增加 MCP 工具数。沙箱堆 16 MiB、栈 256 KiB，纯计算约 1 秒，宿主回调等待另计。[程序宿主](../music_desktop/src/ptc.ts)限制源码 32 KiB、每程序 64 次调用、总时长 120 秒。
+**程序化工具调用（PTC）。** 本地 `music_program` 在独立 Worker 的 QuickJS WASM 沙箱内运行，通过 JSON 桥调用已授权工具。沙箱限制运行时长、内存和回调次数，隔离文件、网络和宿主全局对象。[程序调用宿主](../music_desktop/src/ptc.ts)
 
 ## 一轮对话怎样推进
 
@@ -125,16 +131,20 @@ sequenceDiagram
     H->>E: 重新读取现场
 ```
 
-一次用户发送是一轮，轮内可有多次模型请求。**Prompt Cache 冻结的是可写创作轮首次构造的工程消息**。工具声明、已整理历史、工程消息排在本轮消息前。写后修订和定位锚点随工具结果追加，只有主进程接受下一次写入的修订。发生真正的历史压缩时会重建快照，下一轮重新读取手改、锁和工程状态。
+可写创作轮首次构造工程消息时冻结请求前缀。后续工具结果在当前轮追加，宿主继续核对实时授权和双修订。历史压缩后重建快照，下一轮重新读入工程状态。紧急折叠只缩短请求副本中允许折叠的旧结果，完整保留工具声明、保护中的调用组和落盘记录。[上下文折叠](../music_desktop/src/context-optimizer.ts)
 
-[上下文管理](../music_desktop/src/context-manager.ts)区分整轮历史和当前调用链。估算占用达到 72% 先折叠旧轮结果，仍达 82% 且有可压缩历史时，按完整轮次摘要，保留偏好、已确认决定和待办。切模型时清理不兼容推理，保留有效签名与调用配对。Flash 发送前另检查输出余量，必要时[紧急折叠](../music_desktop/src/context-optimizer.ts)本轮较早的成功结果。压缩只改变请求副本。
+## 确认、候选与交付
 
-## 预算、写入结算与恢复
+1. **意图与授权。** 自由创作、引导追问与仅建议共享同一对话入口，宿主按模式和任务分配能力。可折叠能力目录填写示例，输入区资产提示回读参考、曲风、录音、音源和在途候选。
+2. **一次性确认。** 模型提出结构化操作，宿主签发绑定作品、线程、轮次、会话代次、工程修订及参数摘要的一次性令牌。确认时先消耗令牌，再复核绑定和范围。状态变化或过期时，需要重新发起。[确认桥](../music_desktop/src/host-action-bridge.ts)
+3. **制作服务。** 参考读取由宿主完成文件选择与授权，保存绑定当前预览。可确认融合两种已学曲风，再使用曲式、和声、编配、音色、混音五层配方。锁旋律换风格核对全曲骨架，保存保护版本后重编伴奏。[曲风配方 Schema](../music_integration/packages/core/style-recipe.ts)
+4. **候选事务。** `mixOnly` 候选在独立修订中渲染，可等响对比原版和候选。修音候选按选定人声片段处理。采纳时复核锁、修订、音源身份和全曲含尾音的真峰值。独立候选的真峰须严格低于 −0.3 dBTP。[混音候选契约](../contracts/engine-integration/CANDIDATE_MIX.md)
+5. **成套交付。** Desktop 经原生目录选择取得目标授权，按明确指定的人声轨渲染完整母带、纯伴奏、插入前干声和含混音效果的湿声。所选文件全部通过真峰校验后，音频与清单从暂存区一次发布。[多形态成品交付](USER_MANUAL.md#多形态成品交付)
 
-- **执行边界**　普通桌面可写聊天默认累计输入 `unlimited`，仍记录输入、缓存和推理用量。每轮墙钟 600 秒、256 次工具调用、最多 24 个 PTC 程序。批次外壳和子步骤预扣，PTC 外壳及动态回调分别计数。显式有限额度、只读与独立候选流程按各自配置执行。[执行器](../music_agent_core/packages/pi-core/src/tool-executor.ts)对相同参数和错误连续两次失败给出改策提示，再次原样调用会拦截。请求超时、手停、截断参数拒绝和恢复锁仍有效。
-- **回执结算**　[聊天服务](../music_desktop/src/chat-service.ts)区分成功、失败、跳过与未知。`no_op_reason`、力度修改零音符等不会冒充实际写入。按已确认回执推进版本，保存另核对对应修订。批次或 PTC 中途失败，前面成功的步骤可能已生效。先核对父回执中的 `steps`，仅补未完成部分。未知写入先恢复，禁止盲重放。
-- **原子范围**　`mix_composite` 在副本校验后整体应用。[独立混音候选](../contracts/engine-integration/CANDIDATE_MIX.md)有自己的 `txn_id` 与修订。宿主先预审计，提交前复核锁、音源身份、完整自然尾音和全曲真峰。无法计量或真峰达到 −0.3 dBTP 即拒交。音频听审另按端点、范围、格式、字节与次数授权。
-- **提交与撤销**　活动候选可取消，进入 `COMMITTING` 后断连须核对持久提交身份，确认 `COMMITTED`、`ABORTED` 或进入 `UNCERTAIN`。同一提交可取回原回执。工程和任务记忆按 `group_id` 协调，保存异常先冻结写入并对账。整组撤销或重做重验锁、修订和栈顶身份。重开可能失去内存历史。
-- **可观测性**　[Run Ledger](../music_desktop/src/desktop-ledger.ts)由 Electron Main 单写，按任务、运行、轮、步骤与调用关联，分段追加 NDJSON。队列有界，磁盘满会报告缺口。仅修复末段残缺末行，中段损坏隔离。全局限 128 MiB、保留 30 天。续作依据是保存回执与核盘结果，日志仅供定位。
+## 保护边界与核盘续作
+
+工具执行、工程修订推进和保存各有回执。多步操作中断时，已确认的步骤可能已经生效，结果不明的写入或未确认导出需要先结算。桌面保护过期修订、锁范围与输入截断等边界。
+
+核盘把**工程引用、原生会话、引擎修订、盘面摘要和会话代次**绑定为五元组，同时关联源线程、轮次、原请求、选区和历史。用户点「在新对话继续」时，宿主持有作品租约并再次核对磁盘。续作在磁盘上分阶段暂存，以原线程续作权封存为提交点，完成后原子发布新线程的清单。若中途崩溃，恢复时按封存状态完成发布或清理暂存。新线程只接收核对过的工程快照与剩余意图。[核盘与续作结算](../music_desktop/src/chat-settlement.ts)
 
 [文档首页](README.md) · [共享契约目录](../contracts/README.md) · [引擎协议](../music_engine/docs/WAVE2_PROTOCOL.md) · [设计哲学](DESIGN_PHILOSOPHY.md)
