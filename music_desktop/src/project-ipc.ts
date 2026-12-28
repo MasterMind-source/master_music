@@ -122,7 +122,6 @@ type TaskOperations = {
   unlockScope(scopeId: string): Promise<boolean>;
   cancelPreview(): void;
   invalidateSounds(): void;
-  reference(file: string): Promise<string>;
   readReference(file: string): ReturnType<Desktop["readReference"]>;
   currentReference(): ReturnType<Desktop["currentReference"]>;
   listReferenceBundles(): ReturnType<Desktop["listReferenceBundles"]>;
@@ -838,9 +837,6 @@ export function installProjects(
     "providerActivate",
     "providerTest",
     "providerFetchModels",
-    "modelInfo",
-    "modelWW",
-    "modelId",
     "modelFile",
   ]);
   async function providerOperation(op: string, args: unknown[]) {
@@ -850,9 +846,6 @@ export function installProjects(
     if (op === "providerActivate") return models.activateProvider(args[0]);
     if (op === "providerTest") return models.testProvider(args[0]);
     if (op === "providerFetchModels") return models.fetchModels(args[0]);
-    if (op === "modelInfo") return (await models.current()).info;
-    if (op === "modelWW") return models.selectWW();
-    if (op === "modelId") return models.setModel(args[0]);
     if (op === "modelFile") {
       const pick = await dialog.showOpenDialog(window()!, {
         title: "选择模型连接 .env 文件",
@@ -897,12 +890,12 @@ export function installProjects(
     if (entry.referenceMedia) media.revoke(entry.referenceMedia, id);
     entry.referenceMedia = undefined;
   }
-  async function pickReference(includeMidi: boolean) {
+  async function pickReference() {
     const selected = await dialog.showOpenDialog(window()!, {
       properties: ["openFile"],
       filters: [{
-        name: includeMidi ? "参考音频或 MIDI" : "参考音频",
-        extensions: ["wav", "flac", "mp3", "ogg", "m4a", ...(includeMidi ? ["mid", "midi"] : [])],
+        name: "参考音频或 MIDI",
+        extensions: ["wav", "flac", "mp3", "ogg", "m4a", "mid", "midi"],
       }],
     });
     if (!selected.canceled) return selected.filePaths[0];
@@ -1631,10 +1624,6 @@ export function installProjects(
         filters: [{ name: "音源", extensions: ["sf2", "sfz", "wav", "flac"] }] });
       return pick.canceled ? null : task.relinkSound(args[0], pick.filePaths[0]);
     }
-    if (op === "importSound") {
-      const result = await dialog.showOpenDialog(window()!, {title:"导入音源", properties:["openFile"], filters:[{ name:"音源", extensions:["sf2", "sfz", "wav", "flac"] }]});
-      return result.canceled ? null : task.importSound(result.filePaths[0]);
-    }
     if (op === "importSounds") {
       const pick = await dialog.showOpenDialog(window()!, {
         title: "添加音源",
@@ -1824,10 +1813,9 @@ export function installProjects(
       } : undefined;
       return exported;
     }
-    if (op === "reference" || op === "readReference") {
-      const selected = await pickReference(op === "readReference");
+    if (op === "readReference") {
+      const selected = await pickReference();
       if (!selected) return null;
-      if (op === "reference") return task.reference(selected);
       const reading = await task.readReference(selected);
       clearReferenceMedia(id, entry);
       return reading;
@@ -2273,7 +2261,7 @@ export function installProjects(
       const config = request && { ...(await models.current(request.model)).config, ptc: request.ptc };
       if (config && config.configGeneration !== request?.configGeneration) throw Error("模型连接已变更，请重新发起。");
       const pick = action.kind === "exportVocalBundle" ? pickVocalDirectory : async () => {
-        const file = await pickReference(true);
+        const file = await pickReference();
         check();
         if (file) clearReferenceMedia(id, entry);
         return file;

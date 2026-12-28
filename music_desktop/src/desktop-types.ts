@@ -439,7 +439,6 @@ export type DesktopEditRequest =
   | AudioEnvelopeEditRequest
   | VocalPatchEditRequest
   | [track: string, action: "undo" | "redo", steps: [], revision: number, groupId?: string];
-export type DesktopEditAction = DesktopEditRequest[1];
 export type DesktopEditResult = {
   revision: number;
   engine_revision?: number;
@@ -805,12 +804,10 @@ export interface Desktop extends ListenDesktop {
   onSyncState(listener: (id: string, state: SyncState) => void): () => void;
   modelSettings: (
     id: string,
-    action: "modelInfo" | "modelWW" | "modelId" | "modelFile",
-    value?: string,
+    action: "modelFile",
   ) => Promise<import("./model-connection").ModelInfo | null>;
   openExample: (id: string) => Promise<{ id: string; title: string }>;
   importProject: (id: string) => Promise<{ id: string; title: string } | null>;
-  reference: (id: string) => Promise<string | null>;
   readReference(id: string): Promise<ReferenceReading | null>;
   currentReference(id: string): Promise<ReferenceReading | null>;
   listReferenceBundles(id: string): Promise<ReferenceBundleEntry[]>;
@@ -840,7 +837,6 @@ export interface Desktop extends ListenDesktop {
   openSoundSource(id: string, sound: string): Promise<void>;
   onSoundsChanged(listener: (id: string) => void): () => void;
   installSound(id: string, sound: string): Promise<string>;
-  importSound(id:string): Promise<string | null>;
   importSounds(id: string): Promise<SoundImportResult | null>;
   renameSound(id:string, sound:string, name:string): Promise<void>;
   relinkSound(id:string, sound:string): Promise<string | null>;

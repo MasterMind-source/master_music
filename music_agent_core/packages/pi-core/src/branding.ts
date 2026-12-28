@@ -63,7 +63,6 @@ export const LOGO_PIXEL_GRID: readonly string[] = Object.freeze([
 ]);
 
 export const LOGO_COLUMNS = LOGO_PIXEL_GRID[0]!.length;
-export const LOGO_ROWS = LOGO_PIXEL_GRID.length / 2;
 
 const RESET = "\x1b[0m";
 const BOLD = "\x1b[1m";

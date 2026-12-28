@@ -41,7 +41,6 @@ export function assertProjectSchema(version: unknown) {
     throw new IntegrationError('invalid_input', 'unsupported_schema_version');
   }
 }
-export interface OperationRecord { request_id:string; revision:number; response:Envelope; }
 export function assertFinite(value:unknown, name:string): asserts value is number { if(typeof value!=='number'||!Number.isFinite(value)) throw new IntegrationError('invalid_input',`${name}_not_finite`,false,'correct_the_request_fields_and_retry'); }
 export function assertFiniteRange(value:unknown,name:string,min:number,max:number): asserts value is number { assertFinite(value,name); if(value<min||value>max) throw new IntegrationError('invalid_input',`${name}_out_of_range`,false,'correct_the_request_fields_and_retry'); }
 export class IntegrationError extends Error { constructor(public category:ErrorClass, public code:string, public retryable=false, public hint='inspect_the_error_and_retry_only_after_the_precondition_is_resolved', public details?:unknown){super(code)} }

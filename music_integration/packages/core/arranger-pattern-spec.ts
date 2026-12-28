@@ -59,7 +59,6 @@ const glue = z.object({
 
 const tier = z.object({ harmony, bass, drums }).strict();
 export type PatternTier = z.infer<typeof tier>;
-export type EnergyTier = 'low' | 'mid' | 'high';
 const unique = <T>(values: T[]) => new Set(values).size === values.length;
 const patternSpec = z.object({
   schema_version: z.literal(1),

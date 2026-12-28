@@ -13,7 +13,6 @@ import { resolveWwEnvPath, snapshotHostPi } from "./live-llm-audition-support.ts
  */
 import { musicEngineEnv, residualMusicProcessIds } from "./music-engine-env.ts";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";

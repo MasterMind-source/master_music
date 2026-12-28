@@ -129,7 +129,6 @@ const desktop: Desktop = {
     ipcRenderer.on("sounds-changed", relay);
     return () => ipcRenderer.removeListener("sounds-changed", relay);
   },
-  importSound: (id:string) => ipcRenderer.invoke("desktop-project", id, "importSound"),
   importSounds: (id: string) => ipcRenderer.invoke("desktop-project", id, "importSounds"),
   renameSound: (id:string, sound:string, name:string) => ipcRenderer.invoke("desktop-project", id, "renameSound", sound, name),
   relinkSound: (id:string, sound:string) => ipcRenderer.invoke("desktop-project", id, "relinkSound", sound),
@@ -182,19 +181,13 @@ const desktop: Desktop = {
       ipcRenderer.removeListener("sync-state", f);
     };
   },
-  modelSettings: (
-    id: string,
-    action: "modelInfo" | "modelWW" | "modelId" | "modelFile",
-    value?: string,
-  ) =>
-    ["modelInfo", "modelWW", "modelId", "modelFile"].includes(action)
-      ? ipcRenderer.invoke("desktop-project", id, action, value)
+  modelSettings: (id: string, action: "modelFile") =>
+    action === "modelFile"
+      ? ipcRenderer.invoke("desktop-project", id, action)
       : Promise.reject(Error("无效模型操作")),
   openExample: id => ipcRenderer.invoke("desktop-project", id, "openExample"),
   importProject: (id: string) =>
     ipcRenderer.invoke("desktop-project", id, "importProject"),
-  reference: (id: string) =>
-    ipcRenderer.invoke("desktop-project", id, "reference"),
   readReference: (id: string) => ipcRenderer.invoke("desktop-project", id, "readReference"),
   currentReference: (id: string) => ipcRenderer.invoke("desktop-project", id, "currentReference"),
   listReferenceBundles: (id: string) => ipcRenderer.invoke("desktop-project", id, "listReferenceBundles"),

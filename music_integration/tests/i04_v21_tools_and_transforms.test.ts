@@ -23,7 +23,6 @@ import {
   humanizeNotes,
   transposeNotes,
 } from '../packages/core/music-transforms.js';
-import { analyzeWavBuffer } from '../packages/core/analysis.js';
 import { wavPcm16 } from '../packages/core/amt-providers.js';
 import { stageGmSoundfont, useBuiltinGm } from './fixtures/gm-soundfont.js';
 
