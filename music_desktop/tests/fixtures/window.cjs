@@ -1831,6 +1831,20 @@ app.once("browser-window-created", (_event, win) => {
         await js("typeof require + '/' + typeof process"),
         "undefined/undefined",
       );
+      const wait = async (expression, attempts = 300) => {
+        for (let i = 0; i < attempts; i++) {
+          if (await js(expression)) return;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        throw Error(
+          "Timeout " + expression + " " + (await js("document.body.innerText")),
+        );
+      };
+      const currentProject = "document.querySelector('main[data-project-id]')?.dataset.projectId";
+      // did-finish-load precedes async workspace discovery. Never let it
+      // select the temporary skills project that this fixture deletes.
+      await wait(currentProject);
+      const initialProject = await js(currentProject);
       const skills = await js(`(async () => {
         const api = window.desktop.skills;
         const id = crypto.randomUUID(), other = crypto.randomUUID();
@@ -1854,16 +1868,8 @@ app.once("browser-window-created", (_event, win) => {
           migratedMode: second.skills.find(skill => skill.id === skillId).mode };
       })()`);
       assert.deepEqual(skills, { body: "测试正文", pinned: true, elsewhere: false, mode: "off", deleted: true, migrated: [1, 0], migratedMode: "pinned" });
-      const wait = async (expression, attempts = 300) => {
-        for (let i = 0; i < attempts; i++) {
-          if (await js(expression)) return;
-          await new Promise((r) => setTimeout(r, 50));
-        }
-        throw Error(
-          "Timeout " + expression + " " + (await js("document.body.innerText")),
-        );
-      };
-      const currentProject = "document.querySelector('main[data-project-id]')?.dataset.projectId";
+      assert.equal(await js(currentProject), initialProject);
+      await js(`window.desktop.listThreads('${initialProject}')`);
       const currentThread = "document.querySelector('main[data-thread-id]')?.dataset.threadId";
       const threadState = (expression, project = currentProject) => `(async () => {
         const threads = await window.desktop.listThreads(${project});
