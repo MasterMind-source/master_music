@@ -511,7 +511,7 @@ test("real Lite clip occupancy reaches the desktop program through the ten-tool 
   assert.deepEqual(JSON.parse(saved.content[0].text).score_summary, result.score_summary);
 });
 
-test("Batch A audit retries preserve execution fences and block repeated PTC import/save analysis", async t => {
+test("Batch A audit retries keep rejected PTC imports separate from dispatched analysis saves", async t => {
   const { isReadOnlyMusicTool } = await import("../../music_agent_core/index.ts");
   const { createDesktopChat } = await import("../src/chat-service.ts");
   const audit = { mode: "stem_audit" };
@@ -520,18 +520,27 @@ test("Batch A audit retries preserve execution fences and block repeated PTC imp
   assert.equal(isReadOnlyMusicTool("music_batch", { steps: [{ op: "music_analyze", ...audit }] }, "dedup"), true);
   for (const args of [...writes, { ...audit, save: true }, { ...audit, output_artifact: "x" }])
     assert.equal(isReadOnlyMusicTool("music_analyze", args, "dedup"), false);
-  let chat, calls = 0;
+  let chat;
+  const calls = [];
   const root = await temp(t, () => chat?.close());
-  chat = await createDesktopChat(root, resources, process.execPath, async () => ({ status: "succeeded", revision: ++calls }),
-    async () => ({ revision: 0 }), async () => anchors);
+  chat = await createDesktopChat(root, resources, process.execPath, async (name, args) => {
+    calls.push([name, args]);
+    return { status: "succeeded", revision: calls.length };
+  }, async () => ({ revision: 0 }), async () => anchors);
   const model = await modelServer(t, (res, _, n) => {
     if (n > 4) return answer(res, "已检查");
     const args = writes[Math.floor((n - 1) / 2)];
     invokeTool(res, "write-" + n, "music_program", { code: "call('music_analyze'," + JSON.stringify(args) + ");return " + n });
   });
   await chat.prompt("检查素材", model.config, () => {});
-  for (const n of [2, 4]) assert.match(JSON.parse(wireText(model.requests[n].request.messages.at(-1))).error_code, /ptc_write_already_dispatched/);
-  assert.equal(calls, 2);
+  const result = n => JSON.parse(wireText(model.requests[n].request.messages.at(-1)));
+  for (const n of [1, 2]) {
+    assert.equal(result(n).steps[0].status, "rejected");
+    assert.equal(result(n).error_code, "desktop_host_confirmation_required");
+  }
+  assert.equal(result(3).steps[0].status, "succeeded");
+  assert.match(result(4).error_code, /ptc_write_already_dispatched/);
+  assert.deepEqual(calls, [["music_analyze", writes[1]]]);
 });
 
 test("Batch A Lite note receipts reach the model through direct and PTC writes", async t => {

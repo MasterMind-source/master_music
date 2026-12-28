@@ -1,5 +1,7 @@
 const assert = require("node:assert/strict");
 const path = require("node:path");
+const { randomUUID } = require("node:crypto");
+const { writeFile } = require("node:fs/promises");
 const test = require("node:test");
 const { answer, fault, invokeTool, listenModel, wireText } = require("./fixtures/model-response.cjs");
 const tempDirectory = require("./fixtures/temp-directory.cjs");
@@ -137,7 +139,11 @@ const exportTool = "music_audition_render";
 const exportArgs = { action: "export_wav", artifact: "artifacts/mix.wav" };
 const exportCode = `return call(${JSON.stringify(exportTool)}, ${JSON.stringify(exportArgs)});`;
 
-async function exportChat(t, replies, invoke) {
+const { wavExportFingerprint, writeFingerprint } = require("../src/ptc.ts");
+const { requestDigest } = require("../src/chat-settlement.ts");
+const exportRequest = "请处理 WAV 导出。";
+
+async function exportChat(t, replies) {
   const { createDesktopChat } = await import("../src/chat-service.ts");
   const resources = path.resolve(__dirname, "../build/runtime");
   const receipts = new Map();
@@ -162,14 +168,30 @@ async function exportChat(t, replies, invoke) {
     finally { await tempDirectory.remove(root); }
   });
   const config = { modelId: "test", baseUrl, apiKey: "fixture" };
+  const calls = [];
   return {
-    async reopen(snapshot) {
+    // Older clients could dispatch WAV writes. Recover their persisted markers
+    // without giving the model a way to authorize another export.
+    async reopen(revision, recovery) {
       await chat?.close();
-      chat = await createDesktopChat(root, resources, process.execPath, invoke, snapshot, async () => ({}));
+      if (recovery) {
+        const turnId = randomUUID();
+        const { settlement, ...keys } = recovery;
+        await writeFile(path.join(root, "desktop-chat-pending.json"), JSON.stringify({
+          turnId, text: exportRequest, settlement,
+          ptcRecovery: { threadId: "", turnId, request: exportRequest, requestDigest: requestDigest(exportRequest), ...keys },
+        }));
+      }
+      chat = await createDesktopChat(root, resources, process.execPath, async (name, args, expected) => {
+        calls.push([name, expected]);
+        assert.equal(name, "music_mix");
+        assert.equal(expected, revision);
+        return { status: "succeeded", revision: ++revision };
+      }, async () => ({ revision }), async () => ({}));
       return chat;
     },
-    ask: () => chat.prompt("请处理 WAV 导出。", config, () => {}),
-    receipts,
+    ask: () => chat.prompt(exportRequest, config, () => {}),
+    receipts, calls,
   };
 }
 
@@ -179,150 +201,145 @@ const exportBatch = (res, id, ...prefix) => invokeTool(res, id, "music_batch", {
 });
 const stopTurn = res => fault(res, 401, { message: "fixture stops the turn" });
 
-test("a confirmed WAV export is fenced at its saved revision after restart and can rerun at a new revision", async t => {
-  let revision = 4;
-  const exported = [];
+const confirmation = "desktop_host_confirmation_required";
+const replay = "ptc_write_already_dispatched";
+const edit = res => invokeTool(res, "edit", "music_mix", { action: "update", track_id: "track", volume_db: -8 });
+const confirmed = {
+  settlement: { writeState: "confirmed", confirmedRevision: 4 },
+  writes: [wavExportFingerprint(exportArgs, 4)],
+  receipts: [{ tool: exportTool, action: "export_wav", revision: 4 }],
+};
+const pending = wavExportFingerprint(exportArgs);
+
+test("rejected WAV requests never dispatch or create recovery keys, even after a model failure", async t => {
   const fixture = await exportChat(t, [
     res => exportProgram(res, "first-export"), stopTurn,
+    res => exportProgram(res, "retry"),
+    res => exportBatch(res, "batch"),
+    res => invokeTool(res, "direct", exportTool, exportArgs),
+    res => answer(res, "等待确认。"),
+  ]);
+  const first = await fixture.reopen(4);
+  await assert.rejects(fixture.ask(), error => error.failure?.writeState === "none" && /401/.test(error.message));
+  assert.equal(first.readHistory().ptcRecovery, undefined);
+  assert.equal(first.requiresReopen(), false);
+  await fixture.reopen(4);
+  await fixture.ask();
+  for (const id of ["first-export", "retry", "batch", "direct"])
+    assert.equal(fixture.receipts.get(id).error_code, confirmation);
+  assert.deepEqual(fixture.calls, []);
+});
+
+test("a confirmed WAV export is fenced at its saved revision and needs confirmation at a new revision", async t => {
+  const fixture = await exportChat(t, [
     res => exportProgram(res, "same-revision"),
     res => invokeTool(res, "model-revision", exportTool, { ...exportArgs, expected_revision: 5 }),
-    res => invokeTool(res, "edit", "music_mix", { action: "update", track_id: "track", volume_db: -8 }),
+    edit,
     res => exportProgram(res, "new-revision"),
     res => invokeTool(res, "duplicate-new-revision", exportTool, exportArgs),
     res => answer(res, "已处理。"),
-  ], async (name, args, expected) => {
-    assert.equal(expected, revision);
-    if (name === "music_mix") return { status: "succeeded", revision: ++revision };
-    assert.equal(name, exportTool);
-    exported.push(revision);
-    return { status: "succeeded", artifact: args.artifact, revision };
-  });
-  const snapshot = async () => ({ revision });
-  const { receipts } = fixture;
-  await fixture.reopen(snapshot);
-  await assert.rejects(fixture.ask());
-  assert.equal(receipts.get("first-export").steps[0].status, "succeeded");
-  await fixture.reopen(snapshot);
+  ]);
+  await fixture.reopen(4, confirmed);
   await fixture.ask();
-  for (const id of ["same-revision", "model-revision", "duplicate-new-revision"])
-    assert.match(receipts.get(id).error_code, /ptc_write_already_dispatched/);
+  const { receipts } = fixture;
+  assert.match(receipts.get("same-revision").error_code, /ptc_write_already_dispatched/);
+  assert.equal(receipts.get("model-revision").error_code, replay);
   assert.equal(receipts.get("new-revision").steps[0].revision, 5);
-  assert.deepEqual(exported, [4, 5]);
+  assert.equal(receipts.get("new-revision").steps[0].status, "rejected");
+  for (const id of ["new-revision", "duplicate-new-revision"]) assert.equal(receipts.get(id).error_code, confirmation);
+  assert.deepEqual(fixture.calls, [["music_mix", 4]]);
 });
 
 test("confirmed pure WAV batches follow the host revision across edits and restart", async t => {
-  let revision = 4;
-  const exported = [];
   const fixture = await exportChat(t, [
-    res => exportBatch(res, "first"),
     res => exportBatch(res, "same"),
-    res => invokeTool(res, "edit", "music_mix", { action: "update", track_id: "track", volume_db: -8 }),
+    edit,
     res => exportBatch(res, "after-edit"),
     res => invokeTool(res, "direct-duplicate", exportTool, exportArgs),
     stopTurn,
     res => exportBatch(res, "after-reopen"),
     res => exportBatch(res, "duplicate"),
     res => answer(res, "已处理。"),
-  ], async (name, args, expected) => {
-    assert.equal(expected, revision);
-    if (name === "music_mix") return { status: "succeeded", revision: ++revision };
-    assert.equal(name, "music_batch");
-    exported.push(revision);
-    return { status: "succeeded", revision, steps: [
-      { index: 0, response: { status: "succeeded", revision, artifact: exportArgs.artifact } },
-    ] };
-  });
-  const snapshot = async () => ({ revision });
-  await fixture.reopen(snapshot);
-  await assert.rejects(fixture.ask());
-  revision = 6;
-  await fixture.reopen(snapshot);
+  ]);
+  const chat = await fixture.reopen(4, confirmed);
+  await assert.rejects(fixture.ask(), error => error.failure?.writeState === "confirmed" && /401/.test(error.message));
+  assert.deepEqual(chat.readHistory().ptcRecovery.writes,
+    [...confirmed.writes, writeFingerprint("music_mix", { action: "update", track_id: "track", volume_db: -8 })]);
+  await fixture.reopen(6);
   await fixture.ask();
-  for (const id of ["same", "direct-duplicate", "duplicate"])
-    assert.equal(fixture.receipts.get(id).error_code, "ptc_write_already_dispatched");
-  assert.deepEqual(exported, [4, 5, 6]);
+  assert.equal(fixture.receipts.get("same").error_code, replay);
+  for (const id of ["after-edit", "direct-duplicate", "after-reopen", "duplicate"])
+    assert.equal(fixture.receipts.get(id).error_code, confirmation);
+  assert.deepEqual(fixture.calls, [["music_mix", 4]]);
 });
 
 test("an unconfirmed WAV batch fences even a successful-looking step across recovery", async t => {
-  const exported = [];
   const fixture = await exportChat(t, [
-    res => exportBatch(res, "first"), stopTurn,
     res => exportBatch(res, "retry"),
     res => answer(res, "已核对。"),
     res => invokeTool(res, "direct", exportTool, exportArgs),
     res => answer(res, "再次核对。"),
-  ], async (name, args, expected) => {
-    exported.push([name, expected]);
-    return { status: "succeeded", revision: expected, revision_confirmed: false, steps: [
-      { index: 0, response: { status: "succeeded", revision: expected } },
-    ] };
+  ]);
+  const reopened = await fixture.reopen(5, {
+    settlement: { writeState: "uncertain" }, pendingExports: [pending],
+    writes: [pending, writeFingerprint("music_batch", { steps: [{ op: exportTool, ...exportArgs }] })],
+    receipts: confirmed.receipts,
   });
-  await fixture.reopen(async () => ({ revision: 4 }));
-  await assert.rejects(fixture.ask(), error => error.failure?.writeState === "uncertain");
-  const reopened = await fixture.reopen(async () => ({ revision: 5 }));
+  assert.equal(reopened.requiresReopen(), true);
   await reopened.reconciled();
   await fixture.ask();
-  await fixture.reopen(async () => ({ revision: 6 }));
+  assert.deepEqual(reopened.readHistory().ptcRecovery.writes, [pending]);
+  await fixture.reopen(6);
   await fixture.ask();
-  for (const id of ["retry", "direct"])
-    assert.equal(fixture.receipts.get(id).error_code, "ptc_write_already_dispatched");
-  assert.deepEqual(exported, [["music_batch", 4]]);
+  for (const id of ["retry", "direct"]) assert.equal(fixture.receipts.get(id).error_code, replay);
+  assert.deepEqual(fixture.calls, []);
 });
 
 test("a batch mixing save and WAV export stays fenced across revisions", async t => {
-  let revision = 4;
-  const exported = [];
   const save = { op: "music_project", action: "save" };
   const fixture = await exportChat(t, [
-    res => exportBatch(res, "mixed", save),
-    res => invokeTool(res, "edit", "music_mix", { action: "update", track_id: "track", volume_db: -8 }),
+    edit,
     res => exportBatch(res, "mixed-replay", save),
+    res => exportBatch(res, "fresh", { ...save, expected_revision: 5 }),
     res => answer(res, "已处理。"),
-  ], async (name, args, expected) => {
-    assert.equal(expected, revision);
-    if (name === "music_mix") return { status: "succeeded", revision: ++revision };
-    assert.equal(name, "music_batch");
-    exported.push(revision);
-    return { status: "succeeded", revision,
-      steps: args.steps.map((_, index) => ({ index, response: { status: "succeeded", revision } })) };
-  });
-  await fixture.reopen(async () => ({ revision }));
+  ]);
+  const steps = [save, { op: exportTool, ...exportArgs }];
+  await fixture.reopen(4, { ...confirmed, writes: [
+    ...confirmed.writes, writeFingerprint("music_project", { action: "save", saving_revision: 4 }),
+    writeFingerprint("music_batch", { steps }),
+  ] });
   await fixture.ask();
-  assert.equal(revision, 5);
-  assert.equal(fixture.receipts.get("mixed-replay").error_code, "ptc_write_already_dispatched");
-  assert.deepEqual(exported, [4]);
+  assert.equal(fixture.receipts.get("edit").revision, 5);
+  assert.equal(fixture.receipts.get("mixed-replay").error_code, replay);
+  assert.equal(fixture.receipts.get("fresh").error_code, confirmation);
+  assert.deepEqual(fixture.calls, [["music_mix", 4]]);
 });
 
-for (const [label, receipt] of [
-  ["unknown", { status: "unknown" }],
-  ["unconfirmed", { status: "succeeded", revision: 4, revision_confirmed: false }],
+for (const [label, marker] of [
+  ["interrupted", { programs: [writeFingerprint("music_program", { code: exportCode })] }],
+  ["unconfirmed", { settlement: { writeState: "uncertain" } }],
 ]) {
-  test(`a ${label} WAV export remains fenced at revisions 5 and 6 after normal recovery completion`, async t => {
-    const exported = [];
+  test(`an ${label} WAV export remains fenced at revisions 5 and 6 after normal recovery completion`, async t => {
     const fixture = await exportChat(t, [
-      res => exportProgram(res, "first-export"), stopTurn,
+      res => invokeTool(res, "premature", exportTool, { ...exportArgs, artifact: "artifacts/other.wav" }),
+      res => answer(res, "等待核对。"),
       res => exportProgram(res, "different-program", exportCode + "\n"),
       res => invokeTool(res, "direct-retry", exportTool, { ...exportArgs, master_trim_db: -3 }),
       res => answer(res, "已核对。"),
       res => invokeTool(res, "reopened-retry", exportTool, exportArgs),
       res => exportBatch(res, "batch-retry"),
       res => answer(res, "再次核对。"),
-    ], async (name, args, expected) => {
-      assert.equal(name, exportTool);
-      exported.push(expected);
-      return { artifact: args.artifact, ...receipt };
-    });
-    await fixture.reopen(async () => ({ revision: 4 }));
-    await assert.rejects(fixture.ask(), error => error.failure?.writeState === "uncertain");
-    assert.equal(fixture.receipts.get("first-export").steps[0].uncertain, true);
-    const reopened = await fixture.reopen(async () => ({ revision: 5 }));
+    ]);
+    const reopened = await fixture.reopen(5, { ...marker, writes: [pending], pendingExports: [pending] });
     assert.equal(reopened.requiresReopen(), true);
+    await fixture.ask();
+    assert.equal(fixture.receipts.get("premature").error_code, "write_interrupted");
     await reopened.reconciled();
     await fixture.ask();
-    await fixture.reopen(async () => ({ revision: 6 }));
+    await fixture.reopen(6);
     await fixture.ask();
     for (const id of ["different-program", "direct-retry", "reopened-retry", "batch-retry"])
       assert.match(fixture.receipts.get(id).error_code, /ptc_write_already_dispatched/);
-    assert.deepEqual(exported, [4]);
+    assert.deepEqual(fixture.calls, []);
   });
 }

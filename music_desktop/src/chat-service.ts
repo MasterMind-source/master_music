@@ -2046,6 +2046,21 @@ export async function createDesktopChat(
         let dispatched = false;
         let skillContent: string | undefined;
         try {
+          const replay = !program && writeKey && (dispatchedBefore(completedProgramWrites, m.name, params, expected) ||
+            (!denied && recoveringWrites && batch && !pureExportBatch) ||
+            ((recoveringWrites || continuing || wavExport) && dispatchedBefore(directlyWritten, m.name, params, expected)) ||
+            batchWrites.some(({ name, arguments: args }, index) => {
+              // An earlier batch write can move the head before a save.
+              const head = index > 0 && revisionScoped(name, args) ? args.expected_revision : expected;
+              return typeof head === "number" && (dispatchedBefore(completedProgramWrites, name, args, head) ||
+                dispatchedBefore(directlyWritten, name, args, head));
+            }));
+          const fence = replay
+            ? { status: "rejected", error_code: "ptc_write_already_dispatched", retryable: false,
+                recovery_hint: "inspect receipts and dispatch remaining individual steps" }
+            : write && interruptedWrite
+              ? { status: "rejected", error_code: "write_interrupted", retryable: false, recovery_hint: "desktop_reopen" }
+              : undefined;
           if (localSkill) {
             if ((m.correction ?? 0) < correction) throw Error("plan_superseded");
             skillContent = turnSkills!.load(m.params, m.id);
@@ -2056,7 +2071,10 @@ export async function createDesktopChat(
           } else if ((m.correction ?? 0) < correction) {
             body = { status: "rejected", error_code: "plan_superseded", retryable: false };
           } else if (denied) {
-            body = { status: "rejected", error_code: denied, retryable: false };
+            // A legacy dispatch or outstanding recovery takes precedence over a
+            // new confirmation request. Neither rejection can authorize a write.
+            body = denied === "desktop_host_confirmation_required" && fence
+              ? fence : { status: "rejected", error_code: denied, retryable: false };
           } else if (vocalTool) {
             if (vocalPatch) turn.vocalIsolated = true;
             if (!vocalPatch && !turn.vocalTxn) throw Error("vocal_candidate_required");
@@ -2100,20 +2118,8 @@ export async function createDesktopChat(
               (params.expected_revision === undefined || params.expected_revision === expected) &&
               params.session_id === undefined && !interruptedWrite) {
             body = { status: "succeeded", revision: expected, no_op_reason: "revision_already_saved" };
-          } else if (!program && writeKey && (dispatchedBefore(completedProgramWrites, m.name, params, expected) ||
-            (recoveringWrites && batch && !pureExportBatch) ||
-            ((recoveringWrites || continuing || wavExport) && dispatchedBefore(directlyWritten, m.name, params, expected)) ||
-            batchWrites.some(({ name, arguments: args }, index) => {
-              // An earlier batch write can move the head before a save.
-              const head = index > 0 && revisionScoped(name, args) ? args.expected_revision : expected;
-              return typeof head === "number" && (dispatchedBefore(completedProgramWrites, name, args, head) ||
-                dispatchedBefore(directlyWritten, name, args, head));
-            }))) {
-            body = { status: "rejected", error_code: "ptc_write_already_dispatched", retryable: false,
-              recovery_hint: "inspect receipts and dispatch remaining individual steps" };
-          } else if (write && interruptedWrite) {
-            body = { status: "rejected", error_code: "write_interrupted", retryable: false,
-              recovery_hint: "desktop_reopen" };
+          } else if (fence) {
+            body = fence;
           } else {
             if (write) {
               const keys = writeKey ? [writeKey, ...batchWrites.map(op => dispatchKey(op.name, op.arguments, expected))] : [];
