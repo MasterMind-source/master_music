@@ -292,7 +292,10 @@ async function ipcFixture(t, pick = () => ({ canceled: true, filePaths: [] })) {
   const handlers = new Map(), cards = [];
   const sender = Object.assign(new EventEmitter(), {
     mainFrame: { url: pathToFileURL(ui).href },
-    send(channel, payload) { if (channel === "host-action") cards.push(payload); },
+    send(channel, payload) {
+      // The renderer expires the pending card on null. Only proposals create cards.
+      if (channel === "host-action" && payload !== null) cards.push(payload);
+    },
   });
   const event = { sender, senderFrame: sender.mainFrame };
   const install = loadProjectIPC({

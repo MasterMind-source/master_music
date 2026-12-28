@@ -5,10 +5,9 @@ import { copyFile, lstat, mkdir, open, realpath, rm, stat } from "node:fs/promis
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
-  createSkillStore, type AudioReadingOverrides, type AudioReadingStore, type MusicInvariantsMemory,
+  createSkillStore, redactSecretsAndHostPaths, type AudioReadingOverrides, type AudioReadingStore, type MusicInvariantsMemory,
   type ReferenceSkillGrant, type StdioMcpClient, type WorkbenchCommands, type WorkbenchStateStore,
 } from "../../music_agent_core/index.ts";
-import { redactSecretsAndHostPaths } from "../../music_agent_core/packages/runtime-core/src/security.ts";
 import {
   amtCacheDirectory, hasReferenceHarmonyEvidence, openCachedStem, recipeSkeletonSchema,
   type AudioReferenceBundle, type CheckpointStore, type MidiStagingStore, type ReferenceBundle,

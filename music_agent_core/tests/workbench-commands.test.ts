@@ -85,7 +85,18 @@ test("restyle keeps positional JSON and uses its structured result for slash not
   const calls: Record<string, unknown>[] = [];
   const memory = MusicInvariantsMemory.fromSnapshot({ revision: 30 });
   const commands = new WorkbenchCommands({ taskId: "restyle-json", engineKind: "lite", memory,
-    invoke: async (_tool, _id, input) => {
+    invoke: async (tool, _id, input) => {
+      if (tool === "music_style") {
+        if (input.action === "arranger_list") return response({ arrangers: [{
+          arranger_id: "custom.arranger", builtin: false, supported_styles: ["custom.style"],
+          supported_forms: ["custom_form"], supported_meters: [{ numerator: 4, denominator: 4 }],
+          delegatable_stages: ["accompaniment", "glue"], glue_roles: ["strings"],
+        }] });
+        if (input.action === "get") return response({ profile: { style_id: input.style_id } });
+        if (input.action === "form_get") return response({ form: { form_id: input.form_id } });
+      }
+      if (tool === "music_inspect") return response({ revision: 30, timeline: { numerator: 4, denominator: 4 } });
+      assert.equal(tool, "music_arrange");
       calls.push(input);
       return response({ checkpoint_id: "ckpt-json", lead_swing_adapted: true });
     },
@@ -110,8 +121,8 @@ test("restyle keeps positional JSON and uses its structured result for slash not
     style_recipe: {
       form_layer: { form_id: "custom_form" },
       harmony_layer: { style_id: "custom.style", reharmonize_mode: "color" },
-      arrangement_layers: { drums_groove: "pop_ballad_band", bass: "pop_ballad_band", harmony_comping: "pop_ballad_band",
-        strings_pad: "pop_ballad_band", lead_phrasing: "inherit" },
+      arrangement_layers: { drums_groove: "custom.arranger", bass: "custom.arranger", harmony_comping: "custom.arranger",
+        strings_pad: "custom.arranger", lead_phrasing: "inherit" },
       instrument_layer: { pack_id: "custom_pack", role_sound_overrides: { bass: { sound_id: "gm", preset_id: "gm.bass" } } },
       mix_layer: { preset: "dry_lofi" },
     },

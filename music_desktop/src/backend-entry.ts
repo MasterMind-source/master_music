@@ -12,7 +12,6 @@ import { mixListening, previewDirectory, type MixPublisher } from "./mix-listeni
 import type { MixOptions } from "./desktop-types.ts";
 import { mixCategories, mixAlignment, objectiveAudit, mixerSnapshot, mixChanges, mixReason, mixContext } from "./mix-evidence.ts";
 import { projectError, projectTransactions, type VocalPreviewPublisher } from "./candidate-project.ts";
-import { writerLease } from "../../music_agent_core/packages/runtime-core/src/segments.ts";
 import { isProjectId, projectFolders } from "./project-folders.ts";
 import { createThreadStore, threadPaths } from "./thread-store.ts";
 import { continuationJournal, finishContinuation, requireSettledHistory, sameSelection, stageContinuation, verifyDisk } from "./chat-settlement.ts";
@@ -52,10 +51,9 @@ import {
   WorkbenchStateStore, isReadOnlyMusicTool, normalizeBatchSteps, createProjectSession,
   MusicInvariantsMemory, capabilityResultBody, createMusicToolExecutor, groupLocks, restoredMusicMemory, ExecutionBudgetTracker,
   buildFullSongContextGuidance, isWorkspaceRelativePath, type CapabilityRequest,
-  McpCapabilityPort, StdioMcpClient, hostArguments,
+  McpCapabilityPort, StdioMcpClient, hostArguments, writerLease, redactSecretsAndHostPaths,
 } from "../../music_agent_core/index.ts";
 import { checkedVocalBundleRequest, checkSlash, type HostActionBinding, type HostActionExecutor } from "./host-action-bridge.ts";
-import { redactSecretsAndHostPaths } from "../../music_agent_core/packages/runtime-core/src/security.ts";
 import { createDesktopChat, refineWithAgent, type ManualEditCursor, type ManualEditSync } from "./chat-service.ts";
 import { emptyHistory, freezeAssetSummary, readJson, reconcileTurnSnapshots, repairHistory, writeJsonAtomic, type ChatConfig, type ChatHistory, type PendingEdits } from "./context-manager.ts";
 import type { EditorSelection, LockScopeInput, ManualEdit, ProjectResultSnapshot, TurnOutcome, VelocityEditResult } from "./sync-types.ts";

@@ -195,15 +195,22 @@ test("slash restyle preserves manual edits and archives the confirmed full proje
   await task.command("/tracks");
   assert.equal((await task.listVersions()).total, 0);
 
-  const result = await task.command("/restyle jazz_swing " + JSON.stringify({
+  const { styleRequestFor } = require("../src/workspace-task.ts");
+  const request = styleRequestFor("/restyle jazz_swing " + JSON.stringify({
     skeleton_confirmed: true,
     source_skeleton: { key: "C", sections: [{ section_id: "A", start_bar: 0, end_bar: 2, chords: ["C", "G7"] }] },
   }));
-  assert.match(result, /原位重编曲完成/);
+  const preview = await task.styleCommand(request, t.signal);
+  assert.equal(preview.phase, "confirm");
+  assert.deepEqual(await fs.readFile(disk), before);
+  assert.equal((await task.listVersions()).total, 0);
+  const result = await task.styleCommand({ action: "confirm", token: preview.token }, t.signal);
+  assert.match(result.message, /原位重编曲完成/);
   const after = await fs.readFile(disk);
   assert.ok(JSON.parse(after).tracks.find(track => track.track_id === bass).notes.length > 0);
   const full = (await task.listVersions()).items.filter(item => item.kind !== "partial");
-  assert.deepEqual(full.map(item => item.kind), ["chat", "manual-edit"]);
+  assert.deepEqual(full.map(item => item.kind), ["chat", "protection"]);
+  assert.equal(full[1].id, result.protectionId);
   assert.ok(full.every(item => item.valid));
   assert.equal(full[1].revision, manualRevision);
   assert.equal(full[0].revision, (await task.summary()).revision);

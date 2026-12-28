@@ -15,7 +15,8 @@ export {
   type MeteringState, type ProviderInputUsage, type RequestBudgetDecision,
 } from "./packages/runtime-core/src/budget.ts";
 export { RunLedger, type Correlation, type LedgerEvent } from "./packages/runtime-core/src/run-ledger.ts";
-export { digest } from "./packages/runtime-core/src/segments.ts";
+export { digest, writerLease } from "./packages/runtime-core/src/segments.ts";
+export { redactSecretsAndHostPaths } from "./packages/runtime-core/src/security.ts";
 export { AudioReadingStore, type AudioReadingOverrides } from "./packages/runtime-core/src/audio-reading-store.ts";
 export { WorkbenchStateStore } from "./packages/runtime-core/src/workbench-state.ts";
 export { isWorkspaceRelativePath } from "./packages/runtime-core/src/local-player.ts";
