@@ -1,11 +1,9 @@
 import type { BackingPreviewOptions, VocalCaptureFinishedTake, VocalTakeCommitRequest, ProjectVersion, VersionPage, VersionRestore } from "./desktop-types.ts";
-import type { HostAction, HostActionResult, LiveAssetStatus, StyleGuidance, StyleRequest } from "./desktop-types.ts";
-import { commandPhase, plainSkeleton, styleSkeletonDraft, taskGuidance, type StyleBinding } from "./workspace-task.ts";
-import { readSongMeta } from "./preferences.ts";
-import { checkExportSpace, selectHandoffMidi, songMarkdown, stagePortableProject, type FullMaster } from "./delivery.ts";
-import { musicXML, scoreParts } from "./score.ts";
-import { scorePages } from "./score-pages.ts";
-import { mixerReturns, audioPresets, type AudioPreset, scoreGrids, type ScoreGrid } from "./desktop-types.ts";
+import type { HostActionResult, LiveAssetStatus } from "./desktop-types.ts";
+import type { StyleBinding } from "./workspace-task.ts";
+import { mixerReturns } from "./desktop-types.ts";
+import { createVocalDeliveryService } from "./vocal-delivery-service.ts";
+import { createReferenceWorkflow, referenceAudioTypes, referencePrefix, resolveAmtEnvironment, type RestyleExecution } from "./reference-workflow.ts";
 import { stageSample } from "./sample-import.ts";
 import { audibleTracks, refineBlock, refineBounds, roundLimit, type Diagnosis, type Finding, type Phase, type RefineOptions } from "./listen-contract.ts";
 import { barTimes, diagnosticPrompt, peaks, samplePlan, validateDiagnosis } from "./listen-refine.ts";
@@ -13,7 +11,7 @@ import type { AudioConnection, NativeAudio } from "./native-audio.ts";
 import { mixListening, previewDirectory, type MixPublisher } from "./mix-listening.ts";
 import type { MixOptions } from "./desktop-types.ts";
 import { mixCategories, mixAlignment, objectiveAudit, mixerSnapshot, mixChanges, mixReason, mixContext } from "./mix-evidence.ts";
-import { PEAK_LIMIT_DBTP, projectError, projectTransactions, type PeakGate, type VocalPreviewPublisher } from "./candidate-project.ts";
+import { projectError, projectTransactions, type VocalPreviewPublisher } from "./candidate-project.ts";
 import { writerLease } from "../../music_agent_core/packages/runtime-core/src/segments.ts";
 import { isProjectId, projectFolders } from "./project-folders.ts";
 import { createThreadStore, threadPaths } from "./thread-store.ts";
@@ -26,33 +24,31 @@ import { findUnifiedErrorCode } from "./error-codes.ts";
 import { normalizeModelFamily, type TelemetryEmitter, type TelemetrySample } from "./telemetry.ts";
 export { buildDiagnosticBundle } from "./diagnostics.ts";
 export { bindOperation } from "./desktop-ledger.ts";
-import { isReferenceMeter, type MixerEdit, type MixResult } from "./desktop-types.js";
+import type { MixerEdit, MixResult } from "./desktop-types.js";
 import { isLearnNoiseProfileRequest, mixerPatch, vocalFxAvailable } from "./mixer-edit.js";
-import { execFile, spawn } from "node:child_process";
-import { AudioError, monoWaveHeader, blockRawRecording, checkOutboundAudioFile, vocalFilePrefix, classifyExportError, decodeExportAudio, encodeExportAudio, ExportAudioError, nativeAudioFFmpeg, probeExportEncoder, type AudioClipRange, type ListeningAudioSource, type ListeningSource } from "./native-audio.ts";
+import { execFile } from "node:child_process";
+import { AudioError, monoWaveHeader, checkOutboundAudioFile, vocalFilePrefix, type AudioClipRange, type ListeningAudioSource, type ListeningSource } from "./native-audio.ts";
 export { copyProjectSkills, createSkillStore } from "../../music_agent_core/index.ts";
-import { PreviewFile, type PreviewAudio, type ReferenceAudioType } from "./preview-file.ts";
+import { PreviewFile, type PreviewAudio } from "./preview-file.ts";
 import {
   CheckpointStore, type VersionEntry, type VersionKind,
-  amtCacheDirectory, openCachedStem, type AudioReferenceBundle, type ReferenceBundle,
-  hasReferenceHarmonyEvidence, recipeSkeletonSchema, MidiStagingStore, type StagedMidi, parseMidiBuffer,
-  sendLevelPatch, masterHeadroom, TruePeakMeter, measureWavPeak,
+  MidiStagingStore, type StagedMidi, parseMidiBuffer, sendLevelPatch,
   IntegrationError, desktopVocalPatchAction, desktopVocalPatchStep, requireManualVocalPatch,
-  vocalAnalyzeRequest, vocalQueryRequest, vocalDryPreviewRequest, vocalBundleManifestSchema,
+  vocalAnalyzeRequest, vocalQueryRequest, vocalDryPreviewRequest,
 } from "../../music_integration/index.ts";
 import type { AudioRegion, AudioWaveformWindowRequest, AudioWaveformWindowResult, DesktopEditResult, ImportedSample, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, Region, SampleImportOptions } from "./desktop-types.ts";
 import type { LearnNoiseProfileRequest, LearnNoiseProfileResult } from "./desktop-types.ts";
 import type {
   VocalAnalyzeRequest, VocalAnalyzeResult, VocalQueryRequest, VocalQueryResult,
   VocalDryPreviewRequest, VocalDryPreviewResult,
-  VocalCandidatePreviewRequest, VocalCandidatePreviewResult, SyncState, VocalBundleExportRequest, VocalBundleExportResult,
+  VocalCandidatePreviewRequest, VocalCandidatePreviewResult, SyncState,
 } from "./desktop-types.ts";
 import { barAt, barBeat, beatSeconds, projectBars, listenDuration, type ProjectExtent } from "./transport.ts";
-import type { AmtStatus, ReferenceAsset, ReferenceBundleEntry, ReferenceImportInput, ReferenceImportReceipt, ReferenceSkillDraft, ReferenceSourceMode, ReferenceStem, BassPreviewReport, ExportFormat, ExportResult, MasterReading, LocalSound, ReferenceCalibrationInput, ReferenceDraft, ReferenceHarmonyChoice, ReferenceHarmonySource, ReferenceRange, ReferenceReading, Summary } from "./desktop-types.ts";
+import type { ReferenceBundleEntry, BassPreviewReport, MasterReading, LocalSound, ReferenceHarmonyChoice, Summary } from "./desktop-types.ts";
 import { catalogSound, downloadCatalogSound } from "./sound-library.ts";
 export { soundLibraryCatalog } from "./sound-library.ts";
 import {
-  createSkillStore, type ReferenceSkillGrant, WorkbenchCommands, WORKBENCH_COMMANDS, AudioReadingStore, type AudioReadingOverrides,
+  WorkbenchCommands, WORKBENCH_COMMANDS, AudioReadingStore,
   WorkbenchStateStore, isReadOnlyMusicTool, normalizeBatchSteps, createProjectSession,
   MusicInvariantsMemory, capabilityResultBody, createMusicToolExecutor, groupLocks, restoredMusicMemory, ExecutionBudgetTracker,
   buildFullSongContextGuidance, isWorkspaceRelativePath, type CapabilityRequest,
@@ -97,182 +93,6 @@ type VocalReads = {
   vocal_query: [VocalQueryRequest, VocalQueryResult];
   vocal_dry_preview: [VocalDryPreviewRequest, VocalDryPreviewResult];
 };
-
-const referenceSelector = (asset: ReferenceAsset) => asset.previewId ? { preview_id: asset.previewId } : { bundle_id: asset.bundleId };
-
-type PublishedExport = ExportResult & { peak_gate?: PeakGate; manifest?: string };
-
-function rejectPeak(reason: string, peak?: number): never {
-  throw projectError("true_peak_rejected", {
-    reason, true_peak_dbtp: peak, tail_truncated: reason === "tail_truncated",
-    non_finite: reason === "non_finite_audio",
-  });
-}
-
-function renderPeak(render: Record<string, any>, content: number, padding = 0, legacyStem = false) {
-  const meter = render.engine ?? render;
-  const peak = meter.ebu_r128?.true_peak_dbtp;
-  if (meter.non_finite || render.non_finite) rejectPeak("non_finite_audio");
-  if (meter.tail_truncated || render.render_tail_mode === "truncated_tail")
-    rejectPeak("tail_truncated", peak);
-  if (render.render_tail_mode !== "natural_tail" || !Number.isSafeInteger(content) || content <= 0 ||
-      !Number.isSafeInteger(meter.tail_samples) || meter.tail_samples < 0 ||
-      !Number.isSafeInteger(padding) || padding < 0) rejectPeak("unverified_tail", peak);
-  if (render.frames !== content + meter.tail_samples + padding) rejectPeak("tail_truncated", peak);
-  // Schema 1.0 only meters the master. Its stems are copied float-for-float
-  // and measured below with the same four-phase detector.
-  if (legacyStem && peak === undefined) return undefined;
-  if (!Number.isFinite(peak)) rejectPeak(typeof peak === "number" ? "non_finite_audio" : "missing_true_peak");
-  return peak as number;
-}
-
-// The decoded file can overshoot even when the float source is safe. Count
-// decoded frames too, allowing encoder padding and MP3 sample-rate conversion.
-async function stagedPeak(file: string, frames: number, rate: number, ffmpeg: string,
-  encoded: Exclude<AudioPreset, "wav"> | undefined, signal: AbortSignal) {
-  let nonFinite = false;
-  try {
-    if (!encoded) {
-      if ((await stat(file)).size !== 44 + frames * 8) rejectPeak("tail_truncated");
-      return (await measureWavPeak(file, signal)).true_peak_dbtp;
-    }
-    const outputRate = encoded === "mp3" ? Math.min(rate, 48000) : rate;
-    const meter = new TruePeakMeter(outputRate);
-    let count = 0;
-    await decodeExportAudio(ffmpeg, file, signal, (left, right) => {
-      if (!Number.isFinite(left) || !Number.isFinite(right)) nonFinite = true;
-      meter.add(left, right);
-      count++;
-    });
-    if (!count) rejectPeak("tail_truncated");
-    const peak = meter.finish().true_peak_dbtp;
-    if (count < Math.floor(frames * outputRate / rate)) rejectPeak("tail_truncated", peak);
-    return peak;
-  } catch (error) {
-    if (signal.aborted) throw classifyExportError(error, signal);
-    if (nonFinite || error instanceof Error && error.message === "invalid_peak_sample") rejectPeak("non_finite_audio");
-    if (error instanceof ExportAudioError || error instanceof Error && error.message === "true_peak_rejected") throw error;
-    throw new ExportAudioError("export_meter_failed");
-  }
-}
-
-async function findWindowsPython(): Promise<string | undefined> {
-  const dirs = (process.env.PATH ?? "").split(delimiter).map(dir => dir.trim().replace(/^"|"$/g, "")).filter(isAbsolute);
-  for (const [name, args] of [["python.exe", []], ["py.exe", ["-3"]]] as const) {
-    for (const dir of dirs) {
-      if (basename(dir).toLowerCase() === "windowsapps") continue;
-      const executable = join(dir, name);
-      if (!existsSync(executable)) continue;
-      try {
-        const { stdout } = await promisify(execFile)(executable,
-          [...args, "-I", "-S", "-X", "utf8", "-c", "import sys; print(sys.executable)"],
-          { cwd: dir, timeout: 3000, maxBuffer: 4096, windowsHide: true });
-        const python = stdout.trim();
-        if (isAbsolute(python) && (await stat(python)).isFile()) return python;
-      } catch {
-        // An activation stub or an unconfigured launcher may be on PATH.
-      }
-    }
-  }
-}
-
-let windowsPython: Promise<string | undefined> | undefined;
-
-const referenceAudioTypes: Readonly<Record<string, ReferenceAudioType>> = {
-  ".wav": "audio/wav", ".flac": "audio/flac", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".m4a": "audio/mp4",
-};
-const workspaceReferenceFile = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.(?:wav|flac|mp3|ogg|m4a)$/u;
-const referencePrefix = "ref://workspace_refs/";
-
-type ReferenceSource = {
-  summary: ReferenceReading;
-  facts?: Record<string, unknown>;
-  fileName?: string;
-  sha256: string;
-  requestedRange?: ReferenceRange;
-  preview?: { id: string; bundleId: string; savable: boolean; draft: ReferenceDraft };
-};
-
-type ReferenceSourceAssociation = {
-  schema_version: 1;
-  file_name: string;
-  sha256: string;
-  reading_key?: string;
-  range: ReferenceRange;
-  requested_range?: ReferenceRange;
-  duration_seconds?: number;
-  truncated: boolean;
-};
-
-function sameReferenceRange(a: ReferenceRange | undefined, b: ReferenceRange) {
-  return a?.start === b.start && a.end === b.end;
-}
-
-function stemFileName(index: number, trackName: string) {
-  const cleaned = trackName.replace(/[\p{Cc}\p{Cf}<>:"/\\|?*]/gu, "-").trim();
-  const short = Array.from(cleaned).slice(0, 48).join("").replace(/[. ]+$/u, "");
-  return `${String(index + 1).padStart(2, "0")} ${short || "未命名音轨"}.wav`;
-}
-
-function referenceCalibration(overrides?: AudioReadingOverrides): ReferenceCalibrationInput {
-  const meter = overrides?.meter && `${overrides.meter.numerator}/${overrides.meter.denominator}`;
-  return {
-    bpm: overrides?.bpm,
-    meter: isReferenceMeter(meter) ? meter : undefined,
-    downbeat_seconds: overrides?.downbeat_seconds ?? undefined,
-  };
-}
-
-function midiReferenceSource(bundle: Exclude<ReferenceBundle, AudioReferenceBundle>, previewId?: string): ReferenceSource {
-  const { manifest, skeleton, fact_profile: facts } = bundle;
-  const { bundle_id: bundleId, source_sha256: sha256, calibration, validity } = manifest;
-  const analysis: Omit<ReferenceDraft, "preview_id"> = {
-    calibration_revision: calibration.revision, calibration: calibration.overrides, fact_profile: facts,
-    bpm: facts.bpm, meter: facts.meter, fixed_grid: false, confidence: 1,
-    bars: facts.harmony.length, usable_bars: facts.harmony.filter(b => (b.override ?? b.candidate) !== "N").length,
-    has_transcribed_notes: true, first_bars: [],
-    tracks: skeleton.tracks.map(t => ({ index: t.index, name: t.name, note_count: t.note_count,
-      role: `逻辑轨 ${t.logical_track + 1} · 通道 ${t.channel + 1} · Program ${t.program ?? 0} · ${t.cc_count} CC` })),
-    midi: {
-      ppq: skeleton.ticks_per_quarter, source_bpm: skeleton.bpm,
-      alignment: skeleton.grid_alignment.within_tolerance_ratio, leading_beats: skeleton.first_note!.beat,
-      trim_beats: facts.trim_beats, tempo_points: skeleton.tempo_map.length, meter_points: skeleton.meter_map.length,
-    },
-  };
-  const summary: ReferenceReading = {
-    source_type: "midi", reference_id: "", reading_key: sha256 + ":" + bundleId, name: manifest.name,
-    range: { start: 0, end: facts.duration_seconds }, segment: false, truncated: false, calibration: calibration.overrides,
-    ...(!previewId && { saved: true, bundle: { ...analysis, bundle_id: bundleId, validity, can_generate_skill: validity === "valid" } }),
-  };
-  if (!previewId) return { summary, sha256 };
-  const draft = { ...analysis, preview_id: previewId };
-  return { summary: { ...summary, preview: draft }, sha256, preview: { id: previewId, bundleId, savable: true, draft } };
-}
-
-function summarizeReferenceBundle(bundle: AudioReferenceBundle): Omit<ReferenceDraft, "preview_id"> {
-  const { manifest, skeleton: { time_mapping, bars, raw_seconds, tracks } } = bundle;
-  const { beat_grid: grid } = time_mapping;
-  const { source_mode, provider } = manifest.amt;
-  return {
-    fact_profile: bundle.fact_profile, source_mode, provider,
-    tracks: raw_seconds?.tracks.map(({ name, role, stem_name, notes }, index) =>
-      ({ index, name, role, stem_name, note_count: notes.length })),
-    calibration_revision: manifest.calibration.revision,
-    calibration_bpm: manifest.calibration.overrides.bpm,
-    calibration: referenceCalibration(manifest.calibration.overrides),
-    bpm: time_mapping.bpm,
-    meter: time_mapping.meter,
-    grid: grid && grid.source !== "manual" ? { confidence: grid.confidence, pickup: grid.anacrusisBeats } : undefined,
-    fixed_grid: bundle.warnings.includes("fixed_bar_grid_from_calibration"),
-    confidence: bundle.confidence,
-    bars: bars.length,
-    usable_bars: bars.filter(({ chord }) => chord.trim() && chord !== "N").length,
-    has_transcribed_notes: (source_mode !== "full_mix" || provider !== "deterministic_draft") &&
-      tracks.some(track => track.notes.length > 0),
-    first_bars: bars.slice(0, 16).map(({ index, start_seconds, end_seconds, chord, confidence }) =>
-      ({ index, start_seconds, end_seconds, chord, confidence })),
-  };
-}
 
 // Specific GM presets take precedence over general instrument names.
 const instrumentPresets: ReadonlyArray<readonly [string, RegExp]> = [
@@ -550,45 +370,10 @@ async function openProject(root: string, resources: string, runtime: string, own
   };
   const turnTelemetry = new AsyncLocalStorage<TurnTelemetry>();
   let bassPreview: BassPreviewReport | undefined;
-  let referenceReading: ReferenceSource | undefined;
-  let referenceJob: AbortController | undefined;
-  let setupJob: AbortController | undefined;
-  let loadedAmt: { device?: "cpu" | "cuda"; weights: Record<string, string> } = { weights: {} };
-  const amtEnv: Record<string, string> = {};
-  for (const key of ["HME_AMT_PYTHON", "HME_AMT_MODEL_DIR", "HME_AMT_TIMEOUT_MS", "HME_AMT_CACHE_DIR", "HME_AMT_DEVICE"]) {
-    const value = process.env[key];
-    if (value) amtEnv[key] = value;
-  }
-  const managedModelDir = join(root, "..", "..", "amt-runtime", "models", "current");
-  if (existsSync(managedModelDir)) amtEnv.HME_AMT_MODEL_DIR ??= managedModelDir;
-  const pythonPath = process.platform === "win32" ? ["Scripts", "python.exe"] : ["bin", "python"];
-  const sourceRoot = resolve(resources, "../../..");
-  const localAmt = resolve(resources) === join(sourceRoot, "music_desktop", "build", "runtime") &&
-    existsSync(join(sourceRoot, "music_integration", "scripts", "amt_worker.py"));
-  for (const directory of [join(resources, ".amt_runtime"), ...(localAmt ? [join(sourceRoot, ".amt_runtime")] : [])]) {
-    const python = join(directory, "venv", ...pythonPath);
-    const current = join(directory, "models", "current");
-    const models = existsSync(current) ? current : join(directory, "models");
-    if (isAbsolute(directory) && existsSync(python)) {
-      amtEnv.HME_AMT_PYTHON ??= python;
-      if (existsSync(models)) amtEnv.HME_AMT_MODEL_DIR ??= models;
-      break;
-    }
-  }
-  if (!amtEnv.HME_AMT_PYTHON) {
-    const python = process.platform === "win32" ? await (windowsPython ??= findWindowsPython())
-      : existsSync("/usr/bin/python3") ? "/usr/bin/python3" : undefined;
-    if (python) amtEnv.HME_AMT_PYTHON = python;
-  }
-  amtEnv.HME_AMT_MODEL_DIR ??= managedModelDir;
-  const amtWorker = join(resources, "amt_worker.py");
-  const amtInstaller = join(resources, "amt_setup.py");
+  const amt = await resolveAmtEnvironment(root, resources);
   const windowsEnv = process.platform === "win32" ? {
     SystemRoot: process.env.SystemRoot, LOCALAPPDATA: process.env.LOCALAPPDATA, USERPROFILE: process.env.USERPROFILE,
   } : {};
-  const amtProcessEnv = () => ({
-    ...windowsEnv, ...amtEnv, PATH: process.env.PATH, LANG: "C", LC_ALL: "C", HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1",
-  });
 
   const memoryFile = join(root, "music_invariants.json"),
     memory = await MusicInvariantsMemory.loadFromFile(memoryFile);
@@ -600,9 +385,7 @@ async function openProject(root: string, resources: string, runtime: string, own
   let pendingTurn: { threadId: string; turnId: string; revision: number } | undefined;
   const agentCall = new AsyncLocalStorage<AgentCall>();
   let generation = randomUUID();
-  type RestylePlan = { styleId: string; options: Record<string, unknown>; skeleton?: ReturnType<typeof recipeSkeletonSchema.parse> };
-  const guidance = taskGuidance<{ plan: RestylePlan } | { grant: ReferenceSkillGrant }>();
-  const rearrangement = new AsyncLocalStorage<{ binding: StyleBinding; signal: AbortSignal; protectionId?: string }>();
+  const rearrangement = new AsyncLocalStorage<RestyleExecution>();
   const confirmedAction = new AsyncLocalStorage<{ check: () => void; signal: AbortSignal }>();
   function styleBinding(): StyleBinding {
     return { taskId, root, generation, revision: head.project_revision };
@@ -680,7 +463,7 @@ async function openProject(root: string, resources: string, runtime: string, own
         if (typeof event.engine_version === "string") engineVersion = event.engine_version;
         const project = event.project_revision_after, engine = event.engine_revision_after;
         if (typeof project === "number" && Number.isSafeInteger(project) && project >= head.project_revision) {
-          if (project !== head.project_revision) guidance.clear();
+          if (project !== head.project_revision) references.cancelGuidance();
           head.project_revision = project;
           if (typeof engine === "number" && Number.isSafeInteger(engine)) head.engine_revision = engine;
         }
@@ -695,7 +478,7 @@ async function openProject(root: string, resources: string, runtime: string, own
     defaultDeadlineMs: 75_000,
     env: {
       ...windowsEnv,
-      ...amtEnv,
+      ...amt.amtEnv,
       HME_DECODER_DIR: existsSync(join(resources, "decoders"))
         ? join(resources, "decoders")
         : process.platform === "linux"
@@ -738,7 +521,7 @@ async function openProject(root: string, resources: string, runtime: string, own
       // Candidate commits bypass the live tool executor. Drop pre-adoption
       // bindings and measurements before the next turn takes its snapshot.
       bindings.clear();
-      fullMaster = undefined;
+      delivery.clearMaster();
       clearCatalogReads();
       syncChanged();
     } });
@@ -793,7 +576,6 @@ async function openProject(root: string, resources: string, runtime: string, own
       },
     }, observeScopedExports);
   };
-  let fullMaster: FullMaster | undefined;
   let session = makeSession();
   let workbench: WorkbenchCommands | undefined;
   let openChat: (id: string) => Promise<Chat>;
@@ -945,7 +727,7 @@ async function openProject(root: string, resources: string, runtime: string, own
     transactions.drop();
     session.dispose();
     await closeClient();
-    guidance.clear();
+    references.cancelGuidance();
     generation = randomUUID();
     head = { project_revision: 0, engine_revision: 0 };
     previewDir = await previewDirectory(root);
@@ -957,13 +739,44 @@ async function openProject(root: string, resources: string, runtime: string, own
     await attach(await readFile(refFile, "utf8"));
     await memory.saveToFile(memoryFile);
     clearPreviews();
-    fullMaster = undefined;
+    delivery.clearMaster();
     reconnectNeeded = false;
     return read();
   }
   function lostSession(error: unknown): boolean {
     return /NO_SESSION|MCP process (?:exited|stdin is closed|error)|MCP client closed/i.test(String(error));
   }
+  // These adapters resolve the live client and the calling thread at invocation time.
+  const delivery = createVocalDeliveryService({
+    root, resources, engineBinary, refFile, exportCancelDir, windowsEnv, builtinGM,
+    runProject, recoverRead, readSummary: () => readSummary(),
+    render: request => unwrap(port.invoke(request)),
+    invokeMcpTool: (...args) => client.invokeMcpTool(...args),
+    activeHostAction: () => confirmedAction.getStore(),
+    scoreMemory: () => memory.snapshot(),
+  });
+  const references = createReferenceWorkflow({
+    root, resources, taskId, amt, windowsEnv, audioReadings, midiStaging, store, memory,
+    workbench: () => workbench!, arrangement: () => checkpoints.arrangement(nativeSession),
+    call, runProject, recoverRead, invokeMcpTool: (...args) => client.invokeMcpTool(...args),
+    async readAmtProviders(signal) {
+      const result = await runProject(() => session.invoke("music_analyze", randomUUID(),
+        { mode: "audio_transcribe", list_providers_only: true }, undefined, signal));
+      return unwrap(Promise.resolve(result));
+    },
+    reconnect: () => runProject(async () => {
+      reconnectNeeded = true;
+      await recoverRead(readSummary);
+    }),
+    lostSession,
+    markReconnectNeeded() { reconnectNeeded = true; },
+    freezeWrites, transactions, summary: () => summary(), recordEdit,
+    requiresReopen: () => currentChat().requiresReopen(),
+    checkChatText, activeHostAction: () => confirmedAction.getStore(), styleBinding,
+    stillBound: binding => generation === binding.generation && head.project_revision === binding.revision,
+    runRestyle: (context, work) => rearrangement.run(context, work),
+    needsHostInput,
+  });
   try {
     await client.connect();
     const ref = await readFile(refFile, "utf8").catch((e) => {
@@ -1109,13 +922,7 @@ async function openProject(root: string, resources: string, runtime: string, own
             return { revision };
           },
         },
-        takeReference(actionId, revision) {
-          const binding = styleBinding();
-          if (revision !== binding.revision) throw Error("参考创作已过期，请重新选择。");
-          const selected = guidance.take(binding, actionId);
-          if (!("grant" in selected) || selected.grant.actionId !== actionId) throw Error("参考技能未授权");
-          return { selectedIds: [selected.grant.id], generation: { actionId, grants: [selected.grant] } };
-        },
+        takeReference: references.takeReference,
         finishVersion: (turnId, settlement) => runProject(async () => {
           if (pendingTurn?.threadId !== id || pendingTurn.turnId !== turnId) return;
           if (settlement.writeState !== "confirmed") { pendingTurn = undefined; return; }
@@ -1172,83 +979,6 @@ async function openProject(root: string, resources: string, runtime: string, own
       throw new Error("invalid_artifact");
     return file;
   }
-  async function getAmtStatus(signal?: AbortSignal): Promise<AmtStatus> {
-    const result = await runProject(() => session.invoke("music_analyze", randomUUID(),
-      { mode: "audio_transcribe", list_providers_only: true }, undefined, signal));
-    const { providers } = await unwrap(Promise.resolve(result)) as { providers: AmtStatus["providers"] };
-    return {
-      python: amtEnv.HME_AMT_PYTHON || null, modelDir: amtEnv.HME_AMT_MODEL_DIR || null,
-      providers, availableProviders: providers.filter(provider => provider.available).map(provider => provider.id),
-      device: loadedAmt.device ?? providers.find(provider => provider.available && provider.device)?.device ?? "unknown",
-      loadedTrustedWeights: { ...loadedAmt.weights },
-    };
-  }
-
-  async function openReferenceStems(asset: ReferenceAsset): Promise<Array<Omit<ReferenceStem, "url"> & { audio: PreviewFile }>> {
-    const result = await call("music_style", { action: "get_reference_bundle", ...referenceSelector(asset) }).catch(() => undefined);
-    const bundle = result?.bundle as ReferenceBundle | undefined;
-    if (bundle?.manifest.validity !== "valid" || !("style" in bundle)) return [];
-    const key = bundle.manifest.amt.stem_cache_key;
-    const python = amtEnv.HME_AMT_PYTHON;
-    if (!key || !/^[a-f0-9]{64}$/u.test(key) || !python) return [];
-    const { start, end } = bundle.manifest.analyzed_range_seconds;
-    const child = spawn(python, ["-B", amtWorker, "--stem-lease", key], {
-      cwd: root, env: amtProcessEnv(), stdio: ["pipe", "pipe", "ignore"], windowsHide: true, shell: false,
-    });
-    child.stdin.on("error", () => {});
-    let owners = 1;
-    const release = () => {
-      if (--owners === 0) child.stdin.end();
-    };
-    const opened: Array<Omit<ReferenceStem, "url"> & { audio: PreviewFile }> = [];
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => { child.kill(); reject(Error("分轨缓存暂不可用")); }, 5000);
-        child.on("error", () => { clearTimeout(timeout); reject(Error("分轨缓存暂不可用")); });
-        child.once("exit", () => { clearTimeout(timeout); reject(Error("分轨缓存已失效，请重新提取")); });
-        let output = "";
-        child.stdout.on("data", chunk => {
-          output += String(chunk);
-          if (output.length > 256) { child.kill(); clearTimeout(timeout); reject(Error("分轨租约无效")); }
-          if (output.includes("\n")) {
-            clearTimeout(timeout);
-            if (/^\{"leased":\s*true\}\s*$/u.test(output)) resolve();
-            else reject(Error("分轨租约无效"));
-          }
-        });
-      });
-      const directory = amtCacheDirectory(key, amtEnv.HME_AMT_CACHE_DIR);
-      for (const name of ["bass", "drums", "guitar", "other", "piano", "vocals"] as const) {
-        const file = await openCachedStem(join(directory, name + ".wav")).catch(() => undefined);
-        if (!file) continue;
-        try {
-          const info = await file.stat();
-          if (!info.isFile() || info.nlink !== 1 || info.size < 44 || info.size > 300 * 44100 * 4 + 4096)
-            throw Error("无效分轨音频");
-          const header = Buffer.alloc(12);
-          await file.read(header, 0, header.length, 0);
-          if (header.toString("ascii", 0, 4) !== "RIFF" || header.toString("ascii", 8, 12) !== "WAVE")
-            throw Error("无效分轨音频");
-          const integrated_lufs = bundle.fact_profile?.stems[name]?.integrated_lufs ?? null;
-          owners++;
-          opened.push({ name, integrated_lufs, relative_lufs: null,
-            start_seconds: start, end_seconds: end, audio: new PreviewFile(file, info.size, release) });
-        } catch {
-          await file.close().catch(() => {});
-        }
-      }
-      const loudest = Math.max(-Infinity, ...opened.flatMap(stem => stem.integrated_lufs ?? []));
-      for (const stem of opened)
-        if (stem.integrated_lufs !== null) stem.relative_lufs = Number((stem.integrated_lufs - loudest).toFixed(2));
-      return opened;
-    } catch {
-      for (const { audio } of opened) audio.release();
-      return [];
-    } finally {
-      release();
-    }
-  }
-
   async function artifact(relativePath: string, suffix: string, project?: string) {
     const file = await artifactPath(project ? join(project, relativePath) : relativePath, suffix);
     if (project && !file.startsWith(join(root, project) + sep)) throw Error("invalid_artifact");
@@ -1594,7 +1324,7 @@ async function openProject(root: string, resources: string, runtime: string, own
     transactions.restored();
     listening.clear();
     invalidateSounds();
-    fullMaster = undefined;
+    delivery.clearMaster();
     const warnings: string[] = saved ? [] : ["旧版快照没有音乐记忆，已按恢复后的工程重新校准。"];
     try {
       await resetEditBaseline(head.project_revision, id);
@@ -1620,13 +1350,6 @@ async function openProject(root: string, resources: string, runtime: string, own
     const { resources = [] } = await call("music_sound", { action: "catalog" });
     return resources as SoundResource[];
   }
-  async function listReferenceBundles(): Promise<ReferenceBundleEntry[]> {
-    const { bundles, bundle_names } = await call("music_style", { action: "list_reference_bundles" }) as {
-      bundles: ReferenceBundle["manifest"][]; bundle_names?: Record<string, string>;
-    };
-    return bundles.map(m => ({ bundle_id: m.bundle_id, validity: m.validity, name: bundle_names?.[m.bundle_id] ?? m.bundle_id,
-      ...(m.schema_version === 1 && { analyzed_range_seconds: m.analyzed_range_seconds }) }));
-  }
   async function pendingTakeLabels() {
     const directory = join(root, "media", ".vocal-capture");
     if (!await realpath(directory).then(path => path === directory, () => false)) return [];
@@ -1641,7 +1364,7 @@ async function openProject(root: string, resources: string, runtime: string, own
     return takes.sort((a, b) => a.id.localeCompare(b.id));
   }
   async function assetSources(revision: number) {
-    const source = referenceReading;
+    const source = references.activeSource();
     const selected = source && {
       id: source.summary.bundle?.bundle_id ?? source.preview?.id ?? source.summary.reference_id,
       name: source.summary.name,
@@ -1656,7 +1379,7 @@ async function openProject(root: string, resources: string, runtime: string, own
       otherThread: !!owner && owner.ownerThreadId !== threadId(),
     };
     const [bundles, styles, takes, sounds, boundBundleId] = await Promise.all([
-      listReferenceBundles().catch(() => undefined),
+      references.listReferenceBundles().catch(() => undefined),
       call("music_style", { action: "list" }).then(({ styles }) =>
         (styles as { builtin: boolean; style_id: string; name: string }[]).filter(style => !style.builtin)
           .slice(0, 6).map(style => ({ id: style.style_id, name: style.name }))).catch(() => undefined),
@@ -1980,426 +1703,6 @@ async function openProject(root: string, resources: string, runtime: string, own
     await recordEdit(result.revision, `bind: ${preset}`, track_id);
     return summary();
   }
-  const exportJobs = new Map<string, { abort: AbortController; work: Promise<ExportResult | VocalBundleExportResult> }>();
-  const cancelExports = () => { for (const job of exportJobs.values()) job.abort.abort(); };
-
-  async function privateExportDirectory(prefix: string) {
-    const ref = await readFile(refFile, "utf8");
-    if (!isWorkspaceRelativePath(ref)) throw Error("invalid_project_ref");
-    const project = await realpath(join(root, ref));
-    if (!project.startsWith(root + sep)) throw Error("invalid_project_ref");
-    const tempRoot = join(project, ".tmp");
-    await mkdir(tempRoot, { mode: 0o700 }).catch(error => { if (error.code !== "EEXIST") throw error; });
-    if (!(await lstat(tempRoot)).isDirectory() || await realpath(tempRoot) !== tempRoot)
-      throw Error("invalid_export_artifact");
-    await mkdir(join(project, prefix), { mode: 0o700 });
-    return join(project, prefix);
-  }
-
-  function rememberMaster(state: Record<string, any>, reading?: MasterReading) {
-    fullMaster = reading && { revision: state.revision, catalog_revision: state.catalog_revision,
-      session_id: state.session_id, reading };
-  }
-  async function cancelExport(id: string) {
-    const job = exportJobs.get(id);
-    if (!job) return;
-    job.abort.abort();
-    await job.work.catch(() => {});
-  }
-
-  function exportVocalBundle(request: VocalBundleExportRequest, destination: string,
-    cancellation?: AbortSignal, jobId: string = randomUUID()): Promise<VocalBundleExportResult> {
-    request = structuredClone(checkedVocalBundleRequest(request));
-    const host = confirmedAction.getStore();
-    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(jobId) || exportJobs.has(jobId))
-      return Promise.reject(Error("invalid_export_job"));
-    const abort = new AbortController();
-    const signal = cancellation ? AbortSignal.any([abort.signal, cancellation]) : abort.signal;
-    const work = deliver().finally(() => { exportJobs.delete(jobId); });
-    exportJobs.set(jobId, { abort, work });
-    return work;
-
-    async function deliver(): Promise<VocalBundleExportResult> {
-      let temporary: string | undefined;
-      let staging: string | undefined;
-      try {
-        signal.throwIfAborted();
-        if (typeof destination !== "string" || !isAbsolute(destination) ||
-            destination.split(/[\\/]/).some(part => part === ".." || part === ".") ||
-            /[\u0000-\u001f\u007f-\u009f]/u.test(destination) ||
-            process.platform === "win32" && !/^[a-z]:[\\/]/i.test(destination))
-          throw Error("invalid_output_directory");
-        const selected = resolve(destination);
-        const identity = await lstat(selected, { bigint: true });
-        if (!identity.isDirectory()) throw Error("invalid_output_directory");
-        const parent = await realpath(selected);
-        if (parent.split(sep).some(part => /^media[. ]*$/i.test(part))) throw Error("invalid_protected_output");
-        if (dirname(parent) === parent || process.platform === "win32" && !/^[a-z]:[\\/]/i.test(parent))
-          throw Error("invalid_output_directory");
-        const outDir = join(parent, "Master Music 人声交付-" + randomUUID().slice(0, 12));
-        const prefix = ".tmp/vocal-export-" + randomUUID();
-        const directory = prefix + "/bundle";
-
-        const { source, manifest } = await runProject(async () => {
-          signal.throwIfAborted();
-          const state = await recoverRead(readSummary);
-          host?.check();
-          if (state.schema_version !== "2.0") throw Error("unsupported_legacy_session");
-          if (!state.vocalExportV1) throw Error("vocal_export_v1_unavailable");
-          temporary = await privateExportDirectory(prefix);
-          signal.throwIfAborted();
-          host?.check();
-          const result = await unwrap(port.invoke({
-            operation: "audition_render", operation_id: randomUUID(), expected_revision: state.revision,
-            input: { action: "render_bundle", directory, session_id: state.session_id,
-              deliverables: request.deliverables, vocal_track_ids: request.vocalTrackIds,
-              master_trim_db: request.masterTrimDb, tail_seconds: request.tailSeconds },
-            deadline: Date.now() + 180_000,
-          }));
-          if (result.revision !== state.revision) throw Error("stale_export_revision");
-          const parsed = vocalBundleManifestSchema.safeParse(result);
-          if (!parsed.success || parsed.data.limit_dbtp !== PEAK_LIMIT_DBTP ||
-              parsed.data.deliverables.length !== request.deliverables.length ||
-              parsed.data.deliverables.some((form, i) => form !== request.deliverables[i]) ||
-              parsed.data.vocal_track_ids.length !== request.vocalTrackIds.length ||
-              parsed.data.vocal_track_ids.some(id => !request.vocalTrackIds.includes(id)))
-            throw Error("invalid_vocal_bundle_manifest");
-          for (const file of parsed.data.files)
-            if (file.true_peak_dbtp >= PEAK_LIMIT_DBTP) rejectPeak("true_peak_exceeded", file.true_peak_dbtp);
-          return { source: join(temporary, "bundle"), manifest: parsed.data };
-        });
-        signal.throwIfAborted();
-        if (await realpath(source) !== source) throw Error("invalid_export_artifact");
-        const files = [...manifest.files, { filename: manifest.manifest }];
-        let totalBytes = 0;
-        for (const file of files) {
-          const info = await lstat(join(source, file.filename));
-          if (!info.isFile() || info.nlink !== 1 || info.size === 0 ||
-              ("bytes" in file && info.size !== file.bytes)) throw Error("invalid_export_artifact");
-          totalBytes += info.size;
-        }
-        const checkParent = async () => {
-          const current = await lstat(parent, { bigint: true });
-          if (!current.isDirectory() || current.dev !== identity.dev || current.ino !== identity.ino ||
-              await realpath(parent) !== parent) throw Error("invalid_output_directory");
-        };
-        await checkParent();
-        await checkExportSpace(parent, totalBytes);
-        staging = await mkdtemp(join(parent, ".master-vocal-export-"));
-        for (const { filename } of files) {
-          signal.throwIfAborted();
-          await copyFile(join(source, filename), join(staging, filename), constants.COPYFILE_EXCL);
-        }
-        await checkParent();
-        const existing = await lstat(outDir).catch(error => {
-          if (error.code !== "ENOENT") throw error;
-        });
-        if (existing) throw Error("destination_exists");
-        signal.throwIfAborted();
-        host?.check();
-        // Only the native exclusive rename decides ownership, including races after lstat.
-        await promisify(execFile)(engineBinary, ["publish-vocal-bundle", staging, outDir], {
-          windowsHide: true, env: windowsEnv,
-        }).catch(error => {
-          if (error.stdout && JSON.parse(error.stdout).error_code === "destination_exists")
-            throw Error("destination_exists");
-          throw error;
-        });
-        staging = undefined;
-        const { sidechain_detectors, vocal_dry, ...routingPolicy } = manifest.routing_policy;
-        return {
-          outDir, manifestPath: join(outDir, manifest.manifest),
-          deliverables: manifest.deliverables, vocalTrackIds: manifest.vocal_track_ids,
-          files: manifest.files.map(({ sample_rate, true_peak_dbtp, ...file }) =>
-            ({ ...file, sampleRate: sample_rate, truePeakDbtp: true_peak_dbtp })),
-          limitDbtp: manifest.limit_dbtp, nonlinearSumCaveat: manifest.nonlinear_sum_caveat,
-          routingPolicy: { ...routingPolicy, sidechainDetectors: sidechain_detectors, vocalDry: vocal_dry },
-        };
-      } catch (error) {
-        throw classifyExportError(error, signal);
-      } finally {
-        const cleanup = await Promise.allSettled([staging, temporary].filter(path => path !== undefined)
-          .map(path => rm(path, { recursive: true, force: true, maxRetries: 3 })));
-        if (cleanup.some(result => result.status === "rejected")) console.warn("export_staging_cleanup_failed");
-      }
-    }
-  }
-
-  function exportFiles(format: ExportFormat, destination: string, start_bar: number, end_bar: number,
-    trackIds?: string[], cancellation?: AbortSignal, jobId: string = randomUUID(), packageAudio: AudioPreset = "wav",
-    grid: ScoreGrid = "1/16", printer?: (html: string, signal: AbortSignal) => Promise<Buffer>, master_trim_db?: number) {
-    if (master_trim_db !== undefined && (!audioPresets.includes(format as AudioPreset) ||
-        !Number.isFinite(master_trim_db) || master_trim_db < -120 || master_trim_db >= 0))
-      return Promise.reject(Error("invalid_master_trim_db"));
-    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(jobId) || exportJobs.has(jobId))
-      return Promise.reject(Error("invalid_export_job"));
-    const abort = new AbortController();
-    const signal = cancellation ? AbortSignal.any([abort.signal, cancellation]) : abort.signal;
-    let sourceIdentity: string | undefined;
-    async function deliver(): Promise<PublishedExport> {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const delivered = await exportJob(attempt);
-        if (delivered) return delivered;
-      }
-      throw new ExportAudioError("export_meter_failed");
-    }
-    const work = deliver().finally(() => { exportJobs.delete(jobId); });
-    exportJobs.set(jobId, { abort, work });
-    return work;
-
-    async function exportJob(attempt: number): Promise<PublishedExport | undefined> {
-      const marker = join(exportCancelDir, jobId);
-      const checkCancelled = () => { if (signal.aborted) throw classifyExportError(undefined, signal); };
-      let temporary: string | undefined;
-      let staging: string | undefined;
-      let published = false;
-      let renderDeadline: ReturnType<typeof setTimeout> | undefined;
-      const handoff = format === "daw";
-      const bundle = format === "package";
-      const brief = format === "markdown" || bundle;
-      const score = format === "musicxml" || format === "pdf" || bundle;
-      const audio = bundle ? packageAudio : audioPresets.find(value => value === format);
-      const args = { start_bar, end_bar };
-      const track_ids = trackIds?.slice();
-      const cancelRender = () => {
-        try { writeFileSync(marker, "", { mode: 0o600 }); }
-        catch (error) { abort.abort(classifyExportError(error)); }
-      };
-      try {
-        checkCancelled();
-        if (track_ids !== undefined && (!track_ids.length || new Set(track_ids).size !== track_ids.length ||
-            track_ids.some(id => typeof id !== "string" || !id.trim() || /[\u0000-\u001f\u007f-\u009f]/u.test(id))))
-          throw Error("invalid_track_ids");
-        if (!scoreGrids.includes(grid) || (!score && !audio && !brief && !handoff && format !== "stems" && format !== "midi") ||
-            (brief && track_ids) || !audioPresets.includes(packageAudio)) throw Error("invalid_export_options");
-        const encoded = audio === "wav" ? undefined : audio;
-        const ffmpeg = nativeAudioFFmpeg(resources);
-        if (encoded) await probeExportEncoder(ffmpeg, encoded, signal);
-        await mkdir(exportCancelDir, { recursive: true, mode: 0o700 });
-        const artifacts = await runProject(async () => {
-          checkCancelled();
-          const before = await recoverRead(readSummary);
-          const identity = JSON.stringify([before.session_id, before.revision, before.catalog_revision]);
-          if (sourceIdentity && identity !== sourceIdentity) throw Error("stale_export_revision");
-          sourceIdentity = identity;
-          const bars = projectBars(before as ProjectExtent);
-          const range = bundle ? { start_bar: 0, end_bar: Math.max(1, bars) } : args;
-          const timeline = before.timeline;
-          const seconds = (bar: number) => beatSeconds(timeline, barBeat(timeline, bar));
-          const count = handoff || format === "stems"
-            ? (track_ids?.length ?? before.tracks.length) + new Set(before.mix_buses?.sends?.map((v: { bus_id: string }) => v.bus_id)).size
-            : Number(!!audio);
-          const estimate = count ? count * 8 * timeline.sample_rate * (seconds(range.end_bar) - seconds(range.start_bar)) : 0;
-          await checkExportSpace(root, estimate);
-          await checkExportSpace(destination, estimate);
-          const meta = brief || encoded || score ? await readSongMeta(root) : {};
-          // Schema 1.0 stores only IDs. Resolve its bindings against the same
-          // catalog generation used by the render, inside the project queue.
-          const legacyDigests = new Map<string, string>();
-          if (bundle && before.schema_version === "1.0") {
-            const assets = JSON.parse(await readFile(join(resources, "runtime-manifest.json"), "utf8")).assets;
-            const gm = assets.find((asset: { name: string }) => asset.name === "FluidR3_GM.sf2");
-            if (gm) legacyDigests.set(builtinGM, gm.sha256);
-            if (before.tracks.some((t: Summary["tracks"][number]) => t.sound_binding && t.sound_binding.sound_id !== builtinGM)) {
-              const catalog = await client.invokeMcpTool("music_sound", { action: "catalog", operation_id: randomUUID() });
-              for (const resource of catalog.resources ?? [])
-                if (resource.resource_digest) legacyDigests.set(resource.sound_id, resource.resource_digest);
-            }
-          }
-          const prefix = ".tmp/export-" + jobId;
-          temporary = await privateExportDirectory(prefix);
-          signal.addEventListener("abort", cancelRender, { once: true });
-          renderDeadline = setTimeout(() => abort.abort(new ExportAudioError("export_timeout")), 15 * 60_000);
-          renderDeadline.unref();
-          const routedMidi = handoff && track_ids && (before.mix_buses?.sends?.length || before.mix_buses?.sidechains?.length);
-          async function render(action: string, input: Record<string, unknown>) {
-            checkCancelled();
-            // Formal exports have private artifacts and bypass the audition and delivery observers.
-            const result = await unwrap(port.invoke({
-              operation: "audition_render", operation_id: randomUUID(), expected_revision: before.revision,
-              input: { action, session_id: before.session_id, export_job_id: jobId,
-                ...(track_ids === undefined || action === "export_midi" && routedMidi ? {} : { track_ids }), ...input },
-              deadline: Date.now() + 17 * 60_000,
-            }));
-            checkCancelled();
-            if (result.revision !== before.revision) throw Error("stale_export_revision");
-            return result;
-          }
-          const stems = handoff || format === "stems"
-            ? await render("export_all_stems", { directory: prefix + "/stems", ...args }) : undefined;
-          const midi = bundle || handoff || format === "midi"
-            ? await render("export_midi", { artifact: prefix + "/project.mid", ...(handoff ? args : {}) }) : undefined;
-          const trim = master_trim_db === undefined ? {} : { master_trim_db };
-          // Always certify the native txn_commit extent. Preserve an explicit
-          // bar selection, including silence after the last note in a bar.
-          const full = audio || stems
-            ? await render("export_wav", { artifact: prefix + "/mix.wav", ...trim,
-                ...(bundle && { project_snapshot: true }) })
-            : undefined;
-          const fullPeak = full && renderPeak(full, full.engine?.content_samples);
-          const sameWindow = bundle || range.start_bar === 0 && Number.isSafeInteger(range.end_bar) && range.end_bar > 0 &&
-            Math.round(seconds(range.end_bar) * timeline.sample_rate) === full?.engine?.content_samples;
-          const mixFile = sameWindow ? "mix.wav" : "selection.wav";
-          const wav = !audio ? undefined : sameWindow ? full
-            : await render("export_wav", { artifact: prefix + "/" + mixFile, ...range, ...trim });
-          const sourcePeak = sameWindow ? fullPeak : wav && renderPeak(wav, wav.engine?.content_samples);
-          const parts = score ? await scoreParts(before as Summary & { session_id: string }, track_ids, range,
-            input => client.invokeMcpTool("music_inspect", input, signal), signal) : undefined;
-          const after = await readSummary();
-          if (before.revision !== after.revision || before.session_id !== after.session_id || before.catalog_revision !== after.catalog_revision)
-            throw Error("导出期间工程已更新，请重新导出。");
-          if (full && !track_ids && master_trim_db === undefined)
-            rememberMaster(before, full.engine.ebu_r128);
-          const scoreMemory = parts && memory.snapshot();
-          const tonality = scoreMemory && { key: scoreMemory.key, mode: scoreMemory.mode,
-            key_unspecified: scoreMemory.key_unspecified };
-          return { before, stems, midi, routedMidi, wav, mixFile, fullPeak, sourcePeak, meta, legacyDigests, master: fullMaster,
-            parts, range, sections: scoreMemory?.sections ?? [], tonality };
-        });
-        clearTimeout(renderDeadline);
-        signal.removeEventListener("abort", cancelRender);
-        checkCancelled();
-        const { before, stems, midi, wav } = artifacts;
-        const directory = temporary!;
-        async function artifactPath(source: unknown, expected?: string) {
-          if (typeof source !== "string" || !isWorkspaceRelativePath(source)) throw Error("invalid_export_artifact");
-          const requested = resolve(root, source);
-          const actual = await realpath(requested);
-          if (actual !== requested || !actual.startsWith(directory + sep) ||
-              expected && actual !== join(directory, expected) || !(await stat(actual)).isFile())
-            throw Error("invalid_export_artifact");
-          return actual;
-        }
-        const files: { source: string; filename: string; frames?: number; tail_samples?: number;
-          source_true_peak_dbtp?: number }[] = [];
-        async function collect(rows: Record<string, any>[], returns: boolean) {
-          const manifest = [];
-          for (const [index, row] of rows.entries()) {
-            const { track_id, track_name, bus_id, start_samples, frames, tail_samples, padding_samples } = row;
-            const filename = returns ? `Return-${String(index + 1).padStart(2, "0")}.wav` : stemFileName(index, track_name);
-            const content = stems!.range.end_samples - stems!.range.start_samples;
-            files.push({ source: await artifactPath(row.workspace_artifact), filename, frames, tail_samples,
-              source_true_peak_dbtp: renderPeak(row, content, padding_samples, before.schema_version === "1.0") });
-            manifest.push({ filename, ...(returns ? { bus_id } : { track_id, track_name }),
-              start_samples, frames, tail_samples, padding_samples });
-          }
-          return manifest;
-        }
-        const tracks = await collect(stems?.stems ?? [], false);
-        const returns = await collect(stems?.returns ?? [], true);
-        if (midi) {
-          const source = await artifactPath(midi.workspace_artifact, "project.mid");
-          if (artifacts.routedMidi && track_ids) await selectHandoffMidi(source, before.tracks, track_ids);
-          files.push({ source, filename: "工程.mid" });
-        }
-        if (wav) files.push({ source: await artifactPath(wav.workspace_artifact, artifacts.mixFile), filename: "混音." + audio,
-          frames: wav.frames, tail_samples: wav.engine.tail_samples, source_true_peak_dbtp: artifacts.sourcePeak });
-        let bytes = 0;
-        for (const file of files) bytes += (await stat(file.source)).size;
-        await checkExportSpace(destination, bytes);
-        checkCancelled();
-        staging = await mkdtemp(join(destination, ".master-export-"));
-        const output = join(staging, "ready");
-        await mkdir(output, { mode: 0o700 });
-        const rate = before.timeline.sample_rate;
-        const measurements = [];
-        let headroom: ReturnType<typeof masterHeadroom> = {};
-        let maximum = artifacts.fullPeak;
-        for (const file of files) {
-          checkCancelled();
-          const target = join(output, file.filename);
-          if (encoded && file.filename === "混音." + encoded) {
-            await encodeExportAudio(ffmpeg, file.source, target, signal, encoded,
-              before.timeline.sample_rate, before.name, artifacts.meta);
-            if (!(await stat(target)).size) throw new ExportAudioError("export_encode_failed");
-          } else await copyFile(file.source, target, constants.COPYFILE_EXCL);
-          if (file.frames === undefined) continue; // MIDI
-          const peak = await stagedPeak(target, file.frames, rate, ffmpeg, encoded, signal);
-          if (!Number.isFinite(peak)) rejectPeak("non_finite_audio");
-          if (maximum === undefined) rejectPeak("missing_true_peak");
-          maximum = Math.max(maximum, file.source_true_peak_dbtp ?? peak, peak);
-          if (wav) headroom = masterHeadroom(peak);
-          measurements.push({ filename: file.filename, source_frames: file.frames, tail_samples: file.tail_samples,
-            source_true_peak_dbtp: file.source_true_peak_dbtp ?? peak, true_peak_dbtp: peak });
-        }
-        let peak_gate: PeakGate | undefined;
-        if (wav || stems) {
-          if (!measurements.length || maximum === undefined || !Number.isFinite(maximum)) rejectPeak("missing_true_peak");
-          if (maximum >= PEAK_LIMIT_DBTP) {
-            // Only an explicitly requested safe copy may retry, always from the original.
-            if (master_trim_db !== undefined && attempt < 2 && master_trim_db - maximum - 0.5 >= -120) {
-              master_trim_db -= maximum + 0.5;
-              return;
-            }
-            rejectPeak("true_peak_exceeded", maximum);
-          }
-          peak_gate = { reason: "passed", true_peak_dbtp: maximum, limit_dbtp: PEAK_LIMIT_DBTP,
-            tail_truncated: false, non_finite: false };
-          await writeFile(join(output, "manifest.json"), JSON.stringify({
-            schema_version: 1, revision: before.revision, format, sample_rate: rate,
-            render_tail_mode: "natural_tail", master_trim_db, full_true_peak_dbtp: artifacts.fullPeak,
-            peak_gate, files: measurements,
-          }, null, 2) + "\n", { flag: "wx", signal });
-        }
-        if (handoff) await writeFile(join(output, "交接清单.json"), JSON.stringify({
-          schema_version: 1, midi: "工程.mid", sample_rate: before.timeline.sample_rate, origin_samples: 0,
-          source_range: { ...args, start_samples: stems!.range.start_samples,
-            end_samples: stems!.range.end_samples, revision: before.revision },
-          stems: tracks, returns,
-          note: "所有分轨从 0 对齐。Return 为实际总线输出，含效果和推子，可能混入干声。分轨求和不保证复现非线性 Master 总线处理。",
-        }, null, 2) + "\n", { flag: "wx" });
-        let count = files.length + Number(handoff) + Number(!!peak_gate);
-        if (brief) {
-          await writeFile(join(output, "歌曲简介.md"),
-            songMarkdown(before as Summary & { session_id: string }, artifacts.meta, artifacts.master), { flag: "wx" });
-          count++;
-        }
-        if (bundle) count += await stagePortableProject(
-          engineBinary, root, directory, staging, output, signal, artifacts.legacyDigests,
-        );
-        checkCancelled();
-        if (artifacts.parts) {
-          const xml = musicXML(before as Summary, artifacts.parts, artifacts.meta, artifacts.sections, artifacts.range, grid, artifacts.tonality);
-          if (format !== "pdf") {
-            await writeFile(join(output, "曲谱.musicxml"), xml, { flag: "wx", signal });
-            count++;
-          }
-          if (format !== "musicxml") {
-            if (!printer) throw Error("PDF 曲谱需要 Electron 主进程打印。");
-            checkCancelled();
-            const pdf = await printer(scorePages(xml), signal);
-            await writeFile(join(output, "曲谱.pdf"), pdf, { flag: "wx", signal });
-            count++;
-          }
-        }
-        checkCancelled();
-        const folder = (master_trim_db !== undefined ? "Master Music 安全副本-" : handoff ? "Master Music 交接-" : bundle ? "Master Music 作品-" : "Master Music 导出-") + randomUUID().slice(0, 12);
-        const mix = wav && (track_ids !== undefined || encoded) && typeof wav.effective_track_count === "number" &&
-          typeof wav.non_silent === "boolean" ? { effectiveTrackCount: wav.effective_track_count, nonSilent: wav.non_silent } : undefined;
-        await rename(output, join(destination, folder));
-        published = true;
-        return { folder, count, ...headroom, ...(peak_gate && { peak_gate, manifest: "manifest.json" }),
-          ...(master_trim_db !== undefined && { master_trim_db }), ...(mix ? { mix } : {}),
-          ...(encoded === "mp3" && rate > 48000 && { resample: { from: rate, to: 48000 } }) };
-      } catch (error) {
-        if (!signal.aborted && error instanceof Error && ["non_finite_audio", "tail_truncated"].includes(error.message))
-          rejectPeak(error.message);
-        throw classifyExportError(error, signal);
-      } finally {
-        clearTimeout(renderDeadline);
-        signal.removeEventListener("abort", cancelRender);
-        const cleanup = await Promise.allSettled([
-          staging ? rm(staging, { recursive: true, force: true, maxRetries: 3 }) : undefined,
-          temporary ? rm(temporary, { recursive: true, force: true, maxRetries: 3 }) : undefined,
-          rm(marker, { force: true }),
-        ]);
-        // A cleanup failure cannot turn a completed atomic rename into a
-        // rejected export. Preserve the original failure on preflight errors.
-        if (cleanup.some(result => result.status === "rejected"))
-          console.warn(published ? "export_cleanup_failed" : "export_staging_cleanup_failed");
-      }
-    }
-  }
   const cache = new Map<string, { bytes: PreviewAudio; meter?: MasterReading }>();
   function invalidateSounds() {
     clearCatalogReads();
@@ -2543,7 +1846,7 @@ async function openProject(root: string, resources: string, runtime: string, own
       } : undefined;
       if (!backing && !track_id && !engine?.tail_truncated && (listenEnd === undefined
         ? start_bar === 0 && end_bar === projectBars(previewState as ProjectExtent)
-        : listenEnd === listenDuration(previewState as ProjectExtent))) rememberMaster(previewState, meter);
+        : listenEnd === listenDuration(previewState as ProjectExtent))) delivery.rememberMaster(previewState, meter);
       cache.set(key, { bytes, meter });
       return { revision, bytes, meter };
     } finally {
@@ -2837,149 +2140,6 @@ async function openProject(root: string, resources: string, runtime: string, own
       throw new AudioError("raw_recording_outbound_blocked");
   }
 
-  async function reference(file: string) {
-    const ext = extname(file).toLowerCase();
-    const info = await stat(file);
-    if (!info.isFile() || info.size > 256 * 1024 * 1024 ||
-        !Object.hasOwn(referenceAudioTypes, ext)) throw Error("无效参考音频");
-    const name = randomUUID() + ext;
-    await mkdir(join(root, "references"), { recursive: true, mode: 0o700 });
-    await checkOutboundAudioFile(file);
-    confirmedAction.getStore()?.check();
-    const target = join(root, "references", name);
-    await copyFile(file, target, constants.COPYFILE_EXCL);
-    try {
-      await checkOutboundAudioFile(target);
-      confirmedAction.getStore()?.check();
-    }
-    catch (error) {
-      await rm(target, { force: true });
-      throw error;
-    }
-    return referencePrefix + name;
-  }
-  async function readReferenceSource(ref: string, name: string, segment?: ReferenceRange): Promise<ReferenceSource> {
-    const { report, entry } = await workbench!.readReference(ref, segment);
-    const range = entry?.analyzed_range_seconds;
-    if (!entry || !range) throw Error("参考曲阅读记录未保存");
-    const musical = report.musical as Pick<ReferenceReading, "tempo" | "meter" | "key"> | undefined;
-    const duration = report.source_duration_seconds;
-    const summary: ReferenceReading = {
-      name, reference_id: basename(ref, extname(ref)), reading_key: entry.reading_key, range,
-      duration_seconds: typeof duration === "number" && Number.isFinite(duration) ? duration : undefined,
-      truncated: report.truncated === true, segment: !!segment,
-      calibration: referenceCalibration(entry.user_overrides),
-      tempo: Number.isFinite(musical?.tempo?.bpm) ? musical?.tempo : undefined,
-      meter: Number.isInteger(musical?.meter?.numerator) ? musical?.meter : undefined,
-      key: typeof musical?.key?.key_string === "string" ? musical.key : undefined,
-    };
-    return { summary, fileName: basename(ref), sha256: entry.sha256, requestedRange: segment,
-      facts: report.facts as Record<string, unknown> | undefined };
-  }
-
-  const associationFile = (bundleId: string) => join(root, "references", bundleId + ".source.json");
-  async function saveSourceAssociation(bundleId: string, source: ReferenceSource) {
-    if (!source.fileName) return;
-    const { reading_key, range, duration_seconds, truncated } = source.summary;
-    const association: ReferenceSourceAssociation = {
-      schema_version: 1, file_name: source.fileName, sha256: source.sha256, reading_key, range,
-      requested_range: source.requestedRange, duration_seconds, truncated,
-    };
-    await writeJsonAtomic(associationFile(bundleId), association);
-  }
-
-  async function recoverSourceAssociation(manifest: AudioReferenceBundle["manifest"]): Promise<ReferenceSourceAssociation | undefined> {
-    const { bundle_id, source_sha256, analyzed_range_seconds, reading_key } = manifest;
-    const file = associationFile(bundle_id);
-    const info = await lstat(file).catch(() => undefined);
-    if (info?.isFile() && info.nlink === 1 && info.size <= 4096 && await realpath(file).catch(() => undefined) === file) {
-      const saved = await readJson(file).catch(() => undefined) as ReferenceSourceAssociation | undefined;
-      if (saved?.schema_version === 1 && saved.sha256 === source_sha256 &&
-          typeof saved.file_name === "string" && workspaceReferenceFile.test(saved.file_name) &&
-          sameReferenceRange(saved.range, analyzed_range_seconds)) {
-        const requested = saved.requested_range;
-        if (requested && (!Number.isFinite(requested.start) || !Number.isFinite(requested.end) ||
-            requested.start < 0 || requested.end <= requested.start)) delete saved.requested_range;
-        return saved;
-      }
-    }
-    // Pre-existing bundles may still have a workspace source in the bounded reading history.
-    const entries = await audioReadings.list().catch(() => []);
-    const candidates = entries.flatMap(entry => {
-      const ref = entry.source_locator?.kind === "reference" ? entry.source_locator.reference_path : entry.source_ref;
-      const fileName = ref.startsWith(referencePrefix) && ref.slice(referencePrefix.length);
-      if (!fileName || !workspaceReferenceFile.test(fileName) || entry.sha256 !== source_sha256 ||
-          !sameReferenceRange(entry.analyzed_range_seconds ?? entry.report.analyzed_range_seconds as ReferenceRange | undefined,
-            analyzed_range_seconds)) return [];
-      const { start, end } = entry.requested_range_seconds ?? {};
-      const duration = entry.report.source_duration_seconds;
-      return [{ entry, association: {
-        schema_version: 1 as const, file_name: fileName, sha256: source_sha256, reading_key: entry.reading_key,
-        range: analyzed_range_seconds,
-        requested_range: typeof start === "number" && typeof end === "number" ? { start, end } : undefined,
-        duration_seconds: typeof duration === "number" && Number.isFinite(duration) ? duration : undefined,
-        truncated: entry.report.truncated === true,
-      } }];
-    });
-    return (candidates.find(({ entry }) => entry.reading_key === reading_key) ?? candidates[0])?.association;
-  }
-
-  async function loadSavedReference(bundleId: string): Promise<ReferenceSource> {
-    const { bundle } = await call("music_style", { action: "get_reference_bundle", bundle_id: bundleId }) as { bundle: ReferenceBundle };
-    if (bundle.manifest.bundle_id !== bundleId) throw Error("reference_bundle_identity_mismatch");
-    if (!("style" in bundle)) return midiReferenceSource(bundle);
-    const { manifest, style } = bundle;
-    const analysis = summarizeReferenceBundle(bundle);
-    const association = await recoverSourceAssociation(manifest);
-    const fileName = association?.file_name;
-    const readingKey = association?.reading_key;
-    const summary: ReferenceReading = {
-      name: style.name,
-      reference_id: fileName ? basename(fileName, extname(fileName)) : "",
-      reading_key: typeof readingKey === "string" && readingKey.length <= 256 && readingKey.startsWith(manifest.source_sha256 + ":")
-        ? readingKey : manifest.reading_key,
-      range: manifest.analyzed_range_seconds,
-      duration_seconds: Number.isFinite(association?.duration_seconds) ? association?.duration_seconds : undefined,
-      segment: !!association?.requested_range || manifest.analyzed_range_seconds.start > 0,
-      truncated: association?.truncated === true,
-      calibration: analysis.calibration,
-      saved: true,
-      bundle: {
-        ...analysis, bundle_id: bundleId, validity: manifest.validity,
-        can_generate_skill: manifest.validity === "valid" && !!bundle.fact_profile &&
-          hasReferenceHarmonyEvidence(bundle.skeleton.harmonic_evidence),
-      },
-    };
-    return { summary, fileName, sha256: manifest.source_sha256, requestedRange: association?.requested_range };
-  }
-
-  async function openReferenceAudio(reference: string) {
-    const source = referenceReading;
-    if (!source || source.summary.reference_id !== reference) throw Error("参考曲已切换");
-    if (!source.fileName || !workspaceReferenceFile.test(source.fileName)) throw Error("参考音频暂不可用");
-    const file = join(root, "references", source.fileName);
-    const contentType = referenceAudioTypes[extname(file)];
-    if (!contentType || await realpath(file).catch(() => undefined) !== file) throw Error("参考原音副本暂不可用");
-    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const info = await handle.stat();
-      if (!info.isFile() || info.nlink !== 1 || !info.size || info.size > 256 * 1024 * 1024) throw Error("无效参考音频");
-      const hash = createHash("sha256");
-      const buffer = Buffer.alloc(64 * 1024);
-      for (let offset = 0; offset < info.size;) {
-        const { bytesRead } = await handle.read(buffer, 0, Math.min(info.size - offset, buffer.length), offset);
-        if (!bytesRead) throw Error("参考音频已变更");
-        if (!offset) blockRawRecording(buffer.subarray(0, bytesRead));
-        hash.update(buffer.subarray(0, bytesRead));
-        offset += bytesRead;
-      }
-      if (hash.digest("hex") !== source.sha256 || (await handle.stat()).size !== info.size) throw Error("参考音频已变更");
-      return { audio: new PreviewFile(handle, info.size), contentType };
-    } catch (error) {
-      await handle.close();
-      throw error;
-    }
-  }
   async function mixerEdit(edit: MixerEdit, revision: number) {
     const state = await summary() as Summary;
     if (state.revision !== revision) throw Error("stale_expected_revision");
@@ -3008,7 +2168,7 @@ async function openProject(root: string, resources: string, runtime: string, own
   async function measureMix(at: number, render: (name: string, input: Record<string, unknown>,
     expected_revision: number) => Promise<Record<string, any>>) {
     const prefix = [".tmp", "mix-preview-" + randomUUID()].join("/");
-    const directory = await privateExportDirectory(prefix);
+    const directory = await delivery.privateRenderDirectory(prefix);
     try {
       const result = await render("music_audition_render", { action: "export_wav",
         artifact: prefix + "/mix.wav" }, at);
@@ -3086,7 +2246,7 @@ async function openProject(root: string, resources: string, runtime: string, own
       if (targetTrackIds !== undefined && (!Array.isArray(targetTrackIds) || !targetTrackIds.length ||
           new Set(targetTrackIds).size !== targetTrackIds.length ||
           targetTrackIds.some(id => !project.tracks.some(t => t.track_id === id)))) throw Error("invalid_target_tracks");
-      const selectedReference = referenceTrack ? referenceReading : undefined;
+      const selectedReference = referenceTrack ? references.activeSource() : undefined;
       const reference = selectedReference?.summary;
       if (referenceTrack !== undefined && (!referenceTrack || !reference ||
           ![reference.reference_id, reference.reading_key, reference.bundle?.bundle_id].includes(referenceTrack)))
@@ -3383,132 +2543,6 @@ async function openProject(root: string, resources: string, runtime: string, own
       signal.removeEventListener("abort", cancelled);
     }
   }
-  async function referenceDraft(asset: ReferenceAsset, listeningNote?: string): Promise<ReferenceSkillDraft> {
-    if (listeningNote) checkChatText(listeningNote);
-    const draft = await call("music_style", { action: "export_reference_fact_draft", ...referenceSelector(asset) }) as ReferenceSkillDraft;
-    return { ...draft, ...(listeningNote?.trim() ? { listeningNote: listeningNote.trim() } : {}) };
-  }
-
-  async function restyleSkeleton(supplied?: unknown) {
-    const blueprint = (await checkpoints.arrangement(nativeSession))?.blueprint;
-    const parsed = recipeSkeletonSchema.safeParse(supplied ?? (blueprint && {
-      key: blueprint.key,
-      sections: blueprint.sections.map(({ id, name, start_bar, end_bar, harmony_progression }) =>
-        ({ section_id: id ?? name, start_bar, end_bar, chords: harmony_progression })),
-    }));
-    return parsed.success ? parsed.data : undefined;
-  }
-
-  async function applyRestyle(plan: RestylePlan & { skeleton: NonNullable<RestylePlan["skeleton"]> },
-    binding: StyleBinding, signal: AbortSignal) {
-    const context: NonNullable<ReturnType<typeof rearrangement.getStore>> = { binding, signal };
-    const input = { ...plan.options, source_skeleton: plan.skeleton, skeleton_confirmed: true, allow_lead_swing: false };
-    const result = await rearrangement.run(context, () => workbench!.executeRestyle(
-      plan.styleId + " " + JSON.stringify(input), {}, signal));
-    const protectionId = context.protectionId;
-    const recovery = protectionId ? "\n重编前保护版本 " + protectionId + "，可在版本历史中试听和恢复。" : "";
-    return { result, protectionId, message: result.message + recovery };
-  }
-
-  async function styleCommand(request: Exclude<StyleRequest, { action: "cancel" }>, signal: AbortSignal):
-    Promise<StyleGuidance & { commandStatus?: string }> {
-    signal.throwIfAborted();
-    if ("text" in request && typeof request.text === "string") checkChatText(request.text);
-    if (request.action === "start") checkSlash("/" + request.kind + " " + request.text, false);
-    const binding = styleBinding();
-    const token = randomUUID();
-    const check = () => {
-      signal.throwIfAborted();
-      if (generation !== binding.generation || binding.revision !== head.project_revision || currentChat().requiresReopen() ||
-          memory.snapshot().recovery_required) throw Error("工程已更新，请重新开始引导。");
-    };
-    check();
-    const reply = (kind: StyleGuidance["kind"], phase: StyleGuidance["phase"], message: string): StyleGuidance =>
-      ({ taskId, token, revision: head.project_revision, kind, phase, message });
-
-    if (request.action === "useReference") {
-      guidance.clear();
-      // The renderer selects an asset, never a draft, digest, skill ID or authorization receipt.
-      const draft = await referenceDraft(request.asset);
-      check();
-      const store = createSkillStore(join(resources, "skills"), root);
-      const grant = store.saveGeneratedReference(draft, token);
-      guidance.set(binding, token, { grant });
-      return { ...reply("imitate", "ready", "已选择 $" + grant.id + "。仅本次参考创作使用，项目技能仍默认关闭。"), skillId: grant.id };
-    }
-    if (request.action === "confirm") {
-      const selected = guidance.take(binding, request.token);
-      if (!("plan" in selected) || !selected.plan.skeleton) throw Error("请先核对原曲骨架。");
-      const { result, message, protectionId } = await applyRestyle({ ...selected.plan, skeleton: selected.plan.skeleton }, binding, signal);
-      return { ...reply("restyle", commandPhase(result), message), commandStatus: result.status, protectionId };
-    }
-    let plan: RestylePlan;
-    if (request.action === "skeleton") {
-      const selected = guidance.take(binding, request.token);
-      if (!("plan" in selected)) throw Error("请先选择重编风格。");
-      let draft: ReturnType<typeof plainSkeleton> | undefined;
-      try {
-        draft = plainSkeleton(request.text);
-        const parsed = recipeSkeletonSchema.safeParse(draft);
-        if (!parsed.success) throw Error("请核对骨架。段落名称需唯一，每小节填写一个和弦，最多 256 小节。");
-        plan = { ...selected.plan, skeleton: parsed.data };
-      } catch (error) {
-        guidance.set(binding, token, { plan: { ...selected.plan, skeleton: undefined } });
-        return { ...reply("restyle", "skeleton", (error as Error).message),
-          skeletonDraft: draft && styleSkeletonDraft(draft) };
-      }
-    } else {
-      guidance.clear();
-      if (request.kind === "transcribe") {
-        if (!request.text.trim())
-          return reply("transcribe", "reference", "在参考曲面板选择音频，核对速度和拍号，选择提取模式后点「提取参考和弦」，可试听、分析并选轨导入。");
-        const messages: string[] = [];
-        await workbench!.run("transcribe", request.text, message => messages.push(message), signal);
-        return reply("transcribe", "reference", messages.join("\n"));
-      }
-      if (request.kind === "imitate") {
-        const result = await workbench!.executeImitate(request.text, signal);
-        const phase = commandPhase(result);
-        const { previewId, bundleId } = result.data;
-        const asset = result.ok && result.code === "reference_saved" && bundleId ? { bundleId }
-          : result.ok && result.code === "reference_previewed" && previewId ? { previewId } : undefined;
-        return { ...reply("imitate", phase, result.message), commandStatus: result.status, asset };
-      }
-      // Do not let positional JSON self-confirm on the desktop. Preview just the style first.
-      const expert = /^(\S+)\s+([\[{][\s\S]*)$/u.exec(request.text.trim());
-      let options: Record<string, unknown> = {};
-      if (expert) {
-        if (!/^[\w.-]+$/u.test(expert[1])) throw Error("请检查目标风格 ID。");
-        const parsed = JSON.parse(expert[2]);
-        if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") throw Error("请检查重编参数。");
-        options = parsed;
-      }
-      const result = await workbench!.executeRestyle(expert ? "style=" + expert[1] : request.text.trim(), {}, signal);
-      const phase = commandPhase(result);
-      if (phase !== "skeleton" || !result.data.styleId)
-        return { ...reply("restyle", phase, result.message), commandStatus: result.status };
-      plan = { styleId: result.data.styleId, options, skeleton: await restyleSkeleton(options.source_skeleton) };
-    }
-    const state = await summary() as Summary;
-    check();
-    const tracks = state.tracks.filter(track => track.kind === "midi");
-    const bars = projectBars({ timeline: state.timeline, tracks });
-    if (!bars || tracks.length < 2)
-      return reply("restyle", "done", "请先准备含主旋律音符和伴奏轨的 MIDI 工程，再选择目标风格。");
-    const lead = "目标 " + plan.styleId + " · 修订 " + binding.revision + " · MIDI 共 " + bars + " 小节。";
-    const skeletonDraft = plan.skeleton && styleSkeletonDraft(plan.skeleton);
-    if (plan.skeleton && plan.skeleton.sections.at(-1)!.end_bar < bars) plan.skeleton = undefined;
-    guidance.set(binding, token, { plan });
-    if (!plan.skeleton) {
-      const anchors = memory.snapshot().sections.map(s => s.name + " " + (s.start_bar + 1) + "–" + s.end_bar).join("、");
-      return { ...reply("restyle", "skeleton", lead + (anchors ? "\n工程段落 " + anchors : "") +
-        "\n缺少完整骨架。请在骨架卡片选择调性，逐段填写每小节一个和弦。"), skeletonDraft };
-    }
-    const skeleton = plan.skeleton;
-    return { ...reply("restyle", "confirm", lead + "\n请核对调性 " + skeleton.key + " 和逐小节和弦，可在骨架卡片中修正。\n" +
-      skeleton.sections.map(s => s.section_id + "（" + (s.start_bar + 1) + "–" + s.end_bar + "） " + s.chords.join(" ")).join("\n") +
-      "\n确认后先保存保护版本，再原位重编伴奏，保留主旋律。"), skeletonDraft };
-  }
 
   // The short engine queue cannot double as this lock: a turn awaits many
   // calls on it. Serialize whole public writes, including history and receipt
@@ -3554,108 +2588,8 @@ async function openProject(root: string, resources: string, runtime: string, own
     return result;
   }
 
-  const needsHostInput = (code: string, message: string, ...missingFields: string[]): HostActionResult =>
-    ({ status: "needs_input", code, message, missingFields });
-  const libraryLabel = (value: unknown) => String(redactSecretsAndHostPaths(String(value ?? ""))).slice(0, 160);
-
-  async function hostStyle(action: Extract<HostAction, { kind: "style" }>) {
-    const { params } = action;
-    switch (params.operation) {
-      case "list": {
-        const { styles } = await call("music_style", { action: "list" });
-        return styles.map((style: { style_id: string; name: string }) =>
-          libraryLabel(style.style_id) + " · " + libraryLabel(style.name)).join("\n") || "曲风库为空。";
-      }
-      case "get": {
-        const { profile } = await call("music_style", { action: "get", style_id: params.id });
-        return libraryLabel(profile.style_id) + " · " + libraryLabel(profile.name) + " · " + profile.default_bpm + " BPM";
-      }
-      case "blueprint": {
-        const { blueprint } = await call("music_style", { action: "blueprint", style_id: params.id });
-        return [libraryLabel(blueprint.key) + " · " + blueprint.bpm + " BPM", ...blueprint.sections.map(
-          (section: { name: string; start_bar: number; end_bar: number; harmony_progression: string[] }) =>
-            libraryLabel(section.name) + "（" + (section.start_bar + 1) + "–" + section.end_bar + "） " +
-            section.harmony_progression.map(libraryLabel).join(" "))].join("\n");
-      }
-      case "arranger_list": {
-        const { arrangers } = await call("music_style", { action: "arranger_list" });
-        return arrangers.map((entry: { arranger_id: string; name: string }) =>
-          libraryLabel(entry.arranger_id) + " · " + libraryLabel(entry.name)).join("\n") || "编曲库为空。";
-      }
-      case "arranger_get": {
-        const { arranger } = await call("music_style", { action: "arranger_get", arranger_id: params.id });
-        return [libraryLabel(arranger.arranger_id) + " · " + libraryLabel(arranger.name),
-          "曲风 " + arranger.supported_styles.map(libraryLabel).join("、"),
-          "曲式 " + arranger.supported_forms.map(libraryLabel).join("、")].join("\n");
-      }
-    }
-  }
-
-  async function hostRestyle(params: Extract<HostAction, { kind: "restyle" }>["params"],
-    binding: HostActionBinding, check: () => void, signal: AbortSignal): Promise<HostActionResult> {
-    const { styleId, arrangerId, formId } = params;
-    const options = { arranger_id: arrangerId, form_id: formId };
-    const state = await summary() as Summary;
-    check();
-    const tracks = state.tracks.filter(track => track.kind === "midi");
-    const bars = projectBars({ timeline: state.timeline, tracks });
-    if (!bars || tracks.length < 2 || !tracks.some(track => track.note_count > 0))
-      return needsHostInput("restyle_midi_required", "请先准备含主旋律音符和伴奏轨的 MIDI 工程。", "source_skeleton");
-    const skeleton = await restyleSkeleton();
-    check();
-    if (!skeleton || skeleton.sections.at(-1)!.end_bar < bars)
-      return needsHostInput("confirmed_skeleton_required",
-        "缺少覆盖原曲的完整骨架。请在「保留旋律换风格」中核对调性和段落，并为每小节填写一个和弦。", "source_skeleton");
-    const { result, message, protectionId } = await applyRestyle({ styleId, options, skeleton }, binding, signal);
-    signal.throwIfAborted();
-    return { status: result.status, code: result.code, message, protectionId, missingFields: result.data.missingFields };
-  }
-
-  async function hostReadReference(pickReference: () => Promise<string | undefined>, check: () => void,
-    signal: AbortSignal, transcribe: boolean, assetId?: string): Promise<HostActionResult> {
-    let source: ReferenceSource | undefined;
-    if (assetId) {
-      const current = referenceReading;
-      source = current && [current.summary.reference_id, current.summary.bundle?.bundle_id, current.preview?.id].includes(assetId)
-        ? current : await loadSavedReference(assetId).catch(error => {
-          if (error?.message === "reference_bundle_not_found") return undefined;
-          throw error;
-        });
-      check();
-      if (!source) return needsHostInput("reference_asset_required", "找不到所选参考。请核对素材标识，或重新选档。", "assetId");
-      if (source.summary.bundle?.validity === "invalidated")
-        return needsHostInput("reference_asset_invalidated", "所选参考已失效，请重新选档。", "assetId");
-    }
-    if (!source || source.summary.source_type !== "midi" &&
-        (!source.fileName || await realpath(join(root, "references", source.fileName)).catch(error => {
-          if (error?.code === "ENOENT") return undefined;
-          throw error;
-        }) === undefined)) {
-      check();
-      const file = await pickReference();
-      check();
-      if (!file) return { status: "cancelled", message: "已取消选择参考素材。" };
-      await api.readReference(file);
-      check();
-      source = referenceReading!;
-    }
-    const reading = source.summary;
-    if (transcribe && reading.source_type !== "midi" && !source.preview) {
-      check();
-      referenceReading = source;
-      const draft = await api.extractReference(reading.reading_key, {}, undefined, signal);
-      check();
-      return { status: "succeeded", asset: { previewId: draft.preview_id }, message:
-        "已生成扒谱和曲风提取预览 " + draft.preview_id + " · " + (draft.provider ?? "本地分析") +
-        " · " + draft.usable_bars + " 小节可用，请试听核对后确认保存。" };
-    }
-    if (source.preview) return { status: "succeeded", asset: { previewId: source.preview.id },
-      message: reading.source_type === "midi" ? "已读取 MIDI 谱面，可核对参考素材后保存。"
-        : "已读取扒谱和曲风提取预览，请试听核对后确认保存。" };
-    if (reading.bundle) return { status: "succeeded", asset: { bundleId: reading.bundle.bundle_id },
-      message: "已读取保存的 MIDI 参考谱面。" };
-    return { status: "succeeded", asset: { referenceId: reading.reference_id },
-      message: "已读取参考音频，可用素材标识 " + reading.reference_id + " 提取扒谱与曲风预览。" };
+  function needsHostInput(code: string, message: string, ...missingFields: string[]): HostActionResult {
+    return { status: "needs_input", code, message, missingFields };
   }
 
   async function executeHostAction(...[action, binding, check, signal, pick, model]:
@@ -3669,7 +2603,7 @@ async function openProject(root: string, resources: string, runtime: string, own
           const directory = await pick();
           check();
           if (!directory) return { status: "cancelled", message: "已取消选择交付目录。" };
-          const bundle = await exportVocalBundle(request, directory, signal);
+          const bundle = await delivery.exportVocalBundle(request, directory, signal);
           return { status: "succeeded", message: "已导出 " + bundle.files.length + " 份音频和交付清单。", bundle };
         }
         if (action.kind === "optimizeMix" || action.kind === "vocalRetune") {
@@ -3701,53 +2635,7 @@ async function openProject(root: string, resources: string, runtime: string, own
           return typeof reply === "string" ? needsHostInput("vocal_candidate_missing", "未生成修音候选，请核对片段和要求。")
             : { status: "cancelled", message: "修音回合已暂停。" };
         }
-        if (action.kind === "style") return { status: "succeeded", message: await hostStyle(action) };
-        if (action.kind === "blend") {
-          const [style_a, style_b, ...remaining] = action.params.styleIds;
-          if (remaining.length) return needsHostInput("blend_pair_required", "请先选择两种曲风进行融合。", "styleIds");
-          const new_style_id = "blend-" + randomUUID();
-          const { profile } = await call("music_style", { action: "blend", style_a, style_b, new_style_id, save: true });
-          return { status: "succeeded", message: "已保存融合曲风 " + profile.style_id + " · " + libraryLabel(profile.name) };
-        }
-        if (action.kind === "restyle") return hostRestyle(action.params, binding, check, signal);
-        if (action.kind === "reference") {
-          const { params } = action;
-          switch (params.operation) {
-            case "pick":
-              return hostReadReference(pick, check, signal, false);
-            case "list": {
-              const bundles = await listReferenceBundles();
-              return { status: "succeeded", message: bundles.map(bundle => libraryLabel(bundle.bundle_id) + " · " +
-                libraryLabel(bundle.name) + (bundle.validity === "invalidated" ? "（已失效）" : "")).join("\n") || "暂无已保存的参考素材。" };
-            }
-            case "get": {
-              if (/^[a-f0-9]{64}$/u.test(params.assetId)) {
-                const { bundle } = await call("music_style", { action: "get_reference_bundle", preview_id: params.assetId }) as {
-                  bundle: ReferenceBundle;
-                };
-                const summary = "style" in bundle ? summarizeReferenceBundle(bundle) : midiReferenceSource(bundle).summary.bundle!;
-                return { status: "succeeded", asset: { previewId: params.assetId },
-                  message: "参考预览 " + params.assetId + " · " + summary.bars + " 小节，请试听核对。" };
-              }
-              const { summary } = await loadSavedReference(params.assetId);
-              return { status: "succeeded", asset: { bundleId: params.assetId },
-                message: libraryLabel(summary.name) + " · " + params.assetId + " · " +
-                  (summary.bundle?.validity === "invalidated" ? "已失效" : summary.bundle?.bars + " 小节") };
-            }
-            case "save": {
-              if (referenceReading?.preview?.id !== params.assetId)
-                return needsHostInput("reference_preview_required", "当前参考预览已变更，请重新提取并核对。", "previewId");
-              try {
-                const bundleId = await api.saveReference(params.assetId, false, signal);
-                return { status: "succeeded", asset: { bundleId }, message: "已保存参考素材 " + bundleId + "。" };
-              } catch (error) {
-                if ((error as Error).message !== "low_confidence_reference_requires_review") throw error;
-                return needsHostInput("low_confidence_reference_requires_review", "请试听并在参考曲面板核对低置信度预览。", "review");
-              }
-            }
-          }
-        }
-        return hostReadReference(pick, check, signal, true, action.params.assetId);
+        return references.executeConfirmedAction(action, binding, check, signal, pick);
       }))).then(result => ({ ...result, message: String(redactSecretsAndHostPaths(result.message)) }));
   }
 
@@ -3902,8 +2790,8 @@ async function openProject(root: string, resources: string, runtime: string, own
           label:v.label, category:v.category ?? r.name, source:r.display_name ?? r.name, soundId:r.sound_id,
           aliases:r.aliases, tags:r.tags, contentSha256:r.content_sha256 })));
     },
-    styleCommand,
-    cancelGuidance: guidance.clear,
+    styleCommand: references.styleCommand,
+    cancelGuidance: references.cancelGuidance,
     async command(text: string, config?: ChatConfig) {
       checkChatText(text);
       checkSlash(text, false);
@@ -3917,7 +2805,7 @@ async function openProject(root: string, resources: string, runtime: string, own
             .join(" ")
         );
       if (word === "imitate" || word === "restyle" || word === "transcribe")
-        return (await styleCommand({ action: "start", kind: word, text: rest.join(" ") }, new AbortController().signal)).message;
+        return (await references.styleCommand({ action: "start", kind: word, text: rest.join(" ") }, new AbortController().signal)).message;
       const messages: string[] = [];
       await workbench!.run(
         word as keyof typeof WORKBENCH_COMMANDS,
@@ -4020,87 +2908,20 @@ async function openProject(root: string, resources: string, runtime: string, own
     discardVocalCandidate: (...args: Parameters<Chat["discardVocalCandidate"]>) => currentChat().discardVocalCandidate(...args),
     cancelVocalPreview: transactions.cancelVocalPreview,
     learnNoiseProfile,
-    exportFiles,
-    exportVocalBundle,
-    cancelExport,
-    cancelExports,
-    reference,
-    async readReference(file: string): Promise<ReferenceReading> {
-      const host = confirmedAction.getStore();
-      host?.check();
-      if (/\.midi?$/i.test(file)) {
-        const staged = await midiStaging.stageFile(file);
-        try {
-          host?.check();
-          const result = await workbench!.previewMidiReference({ ...staged, name: basename(file).slice(0, 160) }, host?.signal);
-          host?.check();
-          if (result.bundle.manifest.source_sha256 !== staged.source_sha256) throw Error("reference_source_hash_mismatch");
-          referenceReading = midiReferenceSource(result.bundle, result.preview_id);
-          return referenceReading.summary;
-        } finally { await midiStaging.discard(staged); }
-      }
-      const ref = await reference(file);
-      const name = basename(file, extname(file)).replace(/[\p{Cc}\p{Cf}]/gu, " ").trim().slice(0, 72) || "参考音频";
-      try {
-        const source = await readReferenceSource(ref, name);
-        host?.check();
-        referenceReading = source;
-      } catch (error) {
-        if (host) await rm(join(root, "references", basename(ref)), { force: true });
-        throw error;
-      }
-      return referenceReading.summary;
-    },
-    async currentReference() {
-      if (!referenceReading) {
-        const { reference_bundle_id } = await store.load();
-        if (reference_bundle_id) {
-          const saved = await loadSavedReference(reference_bundle_id).catch(() => undefined);
-          referenceReading ??= saved;
-        }
-      }
-      return referenceReading ? { ...referenceReading.summary, preview: referenceReading.preview?.draft } : null;
-    },
-    listReferenceBundles,
-    async selectReferenceBundle(bundleId: string) {
-      const saved = await loadSavedReference(bundleId);
-      if (saved.summary.bundle?.validity === "valid") {
-        // Upgrade older bundles with a usable locator while it is still in the reading cache.
-        await saveSourceAssociation(bundleId, saved).catch(() => {});
-        await workbench!.bindReferenceBundle(bundleId).catch(() => { saved.summary.binding_pending = true; });
-      }
-      referenceReading = saved;
-      return saved.summary;
-    },
-    async readReferenceRange(reference: string, range: ReferenceRange | null) {
-      const source = referenceReading;
-      if (!source?.fileName || source.summary.reference_id !== reference) throw Error("参考曲已切换");
-      if (source.summary.bundle?.validity === "invalidated") throw Error("参考资产已失效，仅可查看");
-      const duration = source.summary.duration_seconds;
-      if (range && (!Number.isFinite(range.start) || !Number.isFinite(range.end) || range.start < 0 ||
-          range.end <= range.start || range.end - range.start > 600 ||
-          (duration !== undefined && (range.start >= duration || range.end > duration + 0.001))))
-        throw Error("请在录音内选择不超过 600 秒的分析片段，终点须晚于起点。");
-      const next = await readReferenceSource(referencePrefix + source.fileName, source.summary.name, range ?? undefined);
-      if (referenceReading !== source || next.sha256 !== source.sha256) throw Error("参考曲已切换");
-      if (next.summary.reading_key === source.summary.reading_key) {
-        source.summary.segment = next.summary.segment;
-      } else referenceReading = next;
-      return referenceReading.summary;
-    },
-    referenceAudio: openReferenceAudio,
+    exportFiles: delivery.exportFiles,
+    exportVocalBundle: delivery.exportVocalBundle,
+    cancelExport: delivery.cancelExport,
+    cancelExports: delivery.cancelExports,
+    reference: references.reference,
+    readReference: references.readReference,
+    currentReference: references.currentReference,
+    listReferenceBundles: references.listReferenceBundles,
+    selectReferenceBundle: references.selectReferenceBundle,
+    readReferenceRange: references.readReferenceRange,
+    referenceAudio: references.referenceAudio,
     async listeningAudioSource(source: ListeningSource, range: AudioClipRange, signal: AbortSignal): Promise<ListeningAudioSource | null> {
       signal.throwIfAborted();
-      if (source.kind === "reference") {
-        const reading = referenceReading;
-        if (!reading || reading.summary.reading_key !== source.readingKey ||
-            range.start < reading.summary.range.start || range.end > reading.summary.range.end) return null;
-        const playback = await openReferenceAudio(source.referenceId).catch(error => {
-          if (error?.code === "raw_recording_outbound_blocked") throw error;
-          return null;
-        });
-        return playback && { ...playback, expectedSha256: reading.sha256 };
-      }
+      if (source.kind === "reference") return references.listeningReferenceSource(source, range);
       const state = await summary();
       if (state.revision !== source.revision) return null;
       await checkOutboundProject(state);
@@ -4112,163 +2933,15 @@ async function openProject(root: string, resources: string, runtime: string, own
       if (bytes instanceof PreviewFile) bytes.retain();
       return { audio: bytes, contentType: "audio/wav" };
     },
-    getAmtStatus,
-    async setupAmtRuntime(source: string) {
-      if (setupJob) throw Error("AMT 安装正在进行");
-      const modelDir = process.env.HME_AMT_MODEL_DIR || managedModelDir;
-      if (!amtEnv.HME_AMT_PYTHON || !isAbsolute(amtEnv.HME_AMT_PYTHON) || !isAbsolute(modelDir) ||
-          basename(modelDir) !== "current" || !existsSync(amtInstaller))
-        throw Error("AMT 安装需要现有 Python 和指向模型仓库 current 的配置");
-      const abort = new AbortController();
-      setupJob = abort;
-      try {
-        const directory = await realpath(source);
-        if (!(await stat(directory)).isDirectory()) throw Error("AMT 模型来源无效");
-        abort.signal.throwIfAborted();
-        await new Promise<void>((resolve, reject) => {
-          const child = execFile(amtEnv.HME_AMT_PYTHON, ["-B", amtInstaller, directory, dirname(modelDir)], {
-            cwd: dirname(amtInstaller), env: amtProcessEnv(), timeout: 120_000, maxBuffer: 32 * 1024, windowsHide: true,
-          }, error => {
-            abort.signal.removeEventListener("abort", cancel);
-            if (abort.signal.aborted) reject(Error("AMT 安装已取消"));
-            else if (error) reject(Error("AMT 模型安装失败"));
-            else resolve();
-          });
-          const cancel = () => { child.kill(); };
-          abort.signal.addEventListener("abort", cancel, { once: true });
-        });
-        loadedAmt = { weights: {} };
-        if (amtEnv.HME_AMT_MODEL_DIR !== modelDir) {
-          amtEnv.HME_AMT_MODEL_DIR = modelDir;
-          await runProject(async () => {
-            reconnectNeeded = true;
-            await recoverRead(readSummary);
-          });
-        }
-        return await getAmtStatus(abort.signal);
-      } finally {
-        setupJob = undefined;
-      }
-    },
-    cancelAmtSetup: () => setupJob?.abort(),
-    cancelReferencePreview: () => referenceJob?.abort(),
-    getReferenceStems: openReferenceStems,
-    generateReferenceSkillDraft: referenceDraft,
-    async importReferenceTracks(input: ReferenceImportInput): Promise<ReferenceImportReceipt> {
-      transactions.cancelVocalPreview();
-      const receipt = await runProject(async () => {
-        if (memory.snapshot().recovery_required || currentChat().requiresReopen()) throw Error("recovery_required");
-        await transactions.beforeManualWrite();
-        const reference_import = { import_id: input.importId, track_indexes: input.trackIndexes,
-          insert_beat: input.insertBeat ?? 0, apply_tempo_map: input.applyTempoMap ?? false };
-        const send = (reconcile_only: boolean) => client.invokeMcpTool("music_style", {
-          action: "import_reference_tracks", operation_id: input.importId, ...referenceSelector(input), expected_revision: input.revision,
-          reference_import: { ...reference_import, reconcile_only },
-        }, undefined, 75_000);
-        let response: Record<string, any>;
-        try {
-          response = await send(false);
-        } catch (error) {
-          if (lostSession(error)) reconnectNeeded = true;
-          response = await recoverRead(() => send(true)).catch(() => ({}));
-        }
-        if (response.status === "uncertain" && !response.import_id)
-          response = await recoverRead(() => send(true)).catch(() => ({}));
-        const unmatched = response.import_id !== input.importId || response.source_revision !== input.revision;
-        if (response.status === "uncertain" || (unmatched && !response.error_code)) await freezeWrites();
-        if (response.error_code) throw Error(response.error_code);
-        if (unmatched)
-          return { status: "uncertain" as const, import_id: input.importId, source_revision: input.revision,
-            revision: input.revision, track_ids: [], tempo_map_applied: false };
-        return response as ReferenceImportReceipt;
-      });
-      if (!receipt.idempotent_replay && (receipt.status === "succeeded" || receipt.status === "partial")) {
-        await summary();
-        await recordEdit(receipt.revision, `导入参考音轨 · ${receipt.track_ids.length} 轨`);
-      }
-      return receipt;
-    },
-    async extractReference(reading: string, { bpm, meter, downbeat_seconds, trim_leading_silence, chords }: ReferenceCalibrationInput, source_mode?: ReferenceSourceMode, signal?: AbortSignal): Promise<ReferenceDraft> {
-      if (referenceJob) throw Error("参考曲提取正在进行");
-      const abort = new AbortController();
-      referenceJob = abort;
-      const active = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
-      try {
-        active.throwIfAborted();
-        let source = referenceReading;
-        if (source?.summary.source_type === "midi" && source.summary.reading_key === reading) {
-          if (source.summary.bundle?.validity === "invalidated") throw Error("参考资产已失效，仅可查看");
-          const current = source.summary.calibration;
-          const result = await workbench!.previewMidiReference({
-            ...(source.preview ? { preview_id: source.preview.id } : { bundle_id: source.summary.bundle?.bundle_id }),
-            midi_overrides: { bpm: bpm ?? current.bpm, meter: meter ?? current.meter,
-              trim_leading_silence: trim_leading_silence ?? current.trim_leading_silence, chords: chords ?? current.chords },
-          }, active);
-          if (referenceReading !== source) throw Error("参考曲已切换");
-          referenceReading = midiReferenceSource(result.bundle, result.preview_id);
-          return referenceReading.preview!.draft;
-        }
-        if (!source?.fileName || source.summary.reading_key !== reading) throw Error("参考曲已切换，请重新选择音频");
-        if (source.summary.bundle?.validity === "invalidated") throw Error("参考资产已失效，仅可查看");
-        const current = source.summary.calibration;
-        const downbeat = downbeat_seconds === undefined ? current.downbeat_seconds : downbeat_seconds;
-        const { range } = source.summary;
-        if (downbeat != null && (!Number.isFinite(downbeat) || downbeat < range.start || downbeat >= range.end ||
-            (bpm ?? current.bpm) === undefined || (meter ?? current.meter) === undefined))
-          throw Error("标记首拍需要明确 BPM 和拍号，且首拍须在分析范围内");
-        if (source.summary.saved) {
-          const fresh = await readReferenceSource(referencePrefix + source.fileName, source.summary.name, source.requestedRange);
-          if (referenceReading !== source || fresh.sha256 !== source.sha256 || !sameReferenceRange(fresh.summary.range, range))
-            throw Error("参考音频或分析范围已变更，请重新选择音频");
-          source = fresh;
-          reading = fresh.summary.reading_key;
-          referenceReading = fresh;
-        }
-        source.preview = undefined;
-        if ((bpm !== undefined && bpm !== current.bpm) || (meter !== undefined && meter !== current.meter) ||
-            (downbeat ?? undefined) !== current.downbeat_seconds) {
-          const effectiveBpm = bpm ?? current.bpm;
-          const effectiveMeter = meter ?? current.meter;
-          const [numerator, denominator] = effectiveMeter?.split("/").map(Number) ?? [];
-          const entry = await workbench!.calibrateReading(reading, {
-            ...(effectiveBpm !== undefined ? { bpm: effectiveBpm } : {}),
-            ...(effectiveMeter ? { meter: { numerator, denominator } } : {}),
-            ...(downbeat !== undefined ? { downbeat_seconds: downbeat } : {}),
-          });
-          source.summary.calibration = referenceCalibration(entry.user_overrides);
-        }
-        active.throwIfAborted();
-        const { preview_id, bundle, amt_device, loaded_trusted_weights } = await workbench!.previewReference(reading, "auto", source.summary.name,
-          { source_mode, signal: active }) as {
-            preview_id: string; bundle: AudioReferenceBundle; amt_device?: "cpu" | "cuda"; loaded_trusted_weights?: Record<string, string>;
-          };
-        active.throwIfAborted();
-        if (bundle.manifest.source_sha256 !== source.sha256) throw Error("reference_source_hash_mismatch");
-        loadedAmt = { device: amt_device, weights: loaded_trusted_weights ?? {} };
-        const analysis = summarizeReferenceBundle(bundle);
-        source.summary.calibration = analysis.calibration;
-        const draft = { preview_id, ...analysis };
-        source.preview = { id: preview_id, bundleId: bundle.manifest.bundle_id,
-          savable: analysis.usable_bars > 0 || !!analysis.has_transcribed_notes, draft };
-        return draft;
-      } finally {
-        referenceJob = undefined;
-      }
-    },
-    async saveReference(preview: string, allowLowConfidence: boolean, signal?: AbortSignal) {
-      const source = referenceReading;
-      if (source?.preview?.id !== preview) throw Error("参考预览已变更，请重新提取并核对");
-      if (!source.preview.savable) throw Error("参考曲缺少可用的旋律或和弦，请校准后重新提取");
-      // Publish the locator before the bundle so a failed pointer update still permits full recovery.
-      await saveSourceAssociation(source.preview.bundleId, source);
-      confirmedAction.getStore()?.check();
-      const bundleId = await workbench!.saveReferencePreview(preview, allowLowConfidence, undefined, signal);
-      if (referenceReading === source) {
-        const saved = await loadSavedReference(bundleId).catch(() => undefined);
-        if (referenceReading === source) referenceReading = saved;
-      }
-      return bundleId;
-    },
+    getAmtStatus: references.getAmtStatus,
+    setupAmtRuntime: references.setupAmtRuntime,
+    cancelAmtSetup: references.cancelAmtSetup,
+    cancelReferencePreview: references.cancelReferencePreview,
+    getReferenceStems: references.getReferenceStems,
+    generateReferenceSkillDraft: references.generateReferenceSkillDraft,
+    importReferenceTracks: references.importReferenceTracks,
+    extractReference: references.extractReference,
+    saveReference: references.saveReference,
     importAudio,
     stageMidi,
     previewMidi,
@@ -4487,10 +3160,7 @@ async function openProject(root: string, resources: string, runtime: string, own
       return artifact(workspace_artifact, ".mid");
     },
     renderPreview, recordingDirectory, commitRecording, backingPreview,
-    async referenceHarmonySources(): Promise<ReferenceHarmonySource[]> {
-      const { harmony_sources } = await call("music_style", { action: "list_reference_bundles", include_harmony_sources: true });
-      return harmony_sources ?? [];
-    },
+    referenceHarmonySources: references.referenceHarmonySources,
     previewBass,
     async discardBassPreview(candidate_id: string) {
       if (bassPreview?.candidate_id !== candidate_id) return;
@@ -4749,10 +3419,10 @@ async function openProject(root: string, resources: string, runtime: string, own
       for (const turn of turns.values()) turn.cancel.abort();
       mediaReadShutdown.abort();
       transactions.close();
-      referenceJob?.abort();
-      setupJob?.abort();
-      cancelExports();
-      await Promise.allSettled([...exportJobs.values()].map(job => job.work));
+      references.cancelReferencePreview();
+      references.cancelAmtSetup();
+      delivery.cancelExports();
+      await delivery.settleExports();
       await Promise.all([...chats.values()].map(chat => chat.close()));
       try {
         await writes;
