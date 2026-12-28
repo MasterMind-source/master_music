@@ -99,7 +99,10 @@ module.exports.checkRestyle = async function checkRestyle({ js, wait, click, tas
   assert.deepEqual(await js("Array.from(document.querySelectorAll('.edit-song:enabled span'), e=>e.textContent)"), [before.name]);
   await send("/restyle 爵士摇摆");
   await wait(`!!${field("骨架调性")}`);
-  await send("骨架 C A: " + Array(5).fill("C G Am F").join(" "));
+  await setInput("骨架调性", "C");
+  await setInput("第 1 段名称", "A");
+  await setInput("第 1 段和弦", Array(5).fill("C G Am F").join(" "));
+  await click("核对段落", guide);
   await wait(`(${confirm})?.matches(':enabled')`);
   assert.equal(await js(`${field("骨架调性")}.value`), "C");
   assert.equal(await js(`${field("第 1 段名称")}.value`), "A");

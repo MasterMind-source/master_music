@@ -266,7 +266,7 @@ test("asset inventory bounds the full UTF-8 prefix and projects only safe labels
     body: "SKILL.md\nFixture skill body",
     token: "sk-proj-private",
     stagedToken: "f5d94e55-5233-49e3-9ad4-2613d1274dba",
-    secret: "fixture-private-credential",
+    secret: "fixture credential",
   };
   const source = {
     reference: { ...unsafe, id: unsafe.path, name: "参考曲 A.wav", ready: true },

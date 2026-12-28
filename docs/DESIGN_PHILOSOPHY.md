@@ -100,7 +100,7 @@
 | --- | --- |
 | **历史压缩后的输出空间校准** | 历史压缩后只清理请求副本中的过期用量（保留原始记录供计费），发送前结合模型上限与校准剩余空间并保留 4,096 token 安全余量；可用输出不足时由 [context-optimizer.ts](../music_desktop/src/context-optimizer.ts) 执行**轮内紧急折叠**——优先压缩本轮较早的成功回执，保留最近两步完整记录、错误、技能、调用参数与思考签名，空间仍不足时明确报错且拒绝执行截断参数。 |
 | **推理占用过高输出空间** | 对官方 `deepseek-flash` 可写对话默认采用低推理档，用户手动选择的档位始终优先，避免复杂隐式重跑。 |
-| **跨轮在线摘要超时** | 跨轮摘要仅整理用户偏好、已确认决定与待办（绝不替代实时锁、工程版本或待核对写入）；官方 Flash 摘要关闭思考并设 15 秒时限，其余路径保持 4 秒，失败时确定性回退本地摘要（见[上下文测试](../music_desktop/tests/context-lifecycle.test.cjs)）。 |
+| **跨轮在线摘要超时** | 跨轮摘要仅整理用户偏好、已确认决定与待办（绝不替代实时锁、工程版本或待核对写入）；官方 Flash 摘要关闭思考并设 15 秒时限，其余路径保持 4 秒，失败时确定性回退本地摘要（见上下文[投影](../music_desktop/tests/context-projection.test.cjs)、[预算](../music_desktop/tests/context-budget.test.cjs)、[恢复](../music_desktop/tests/context-recovery.test.cjs)与 [PTC](../music_desktop/tests/context-ptc.test.cjs)测试）。 |
 
 ---
 

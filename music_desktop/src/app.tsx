@@ -35,7 +35,7 @@ import {
   byLastAccess, cacheWorkspace, defaultGroup, recoveredQueue,
   type BlueprintSubmission, type QueuedMessage, type Task as ThreadTask,
 } from "./workspace-task";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import "./themes.css";
 import "./workbench.css";
@@ -1825,6 +1825,7 @@ function App({ initial }: { initial: Workspace }) {
       }
     });
   }
+  const newChatFromShortcut = useEffectEvent(() => { void newChat(project.groupId); });
   useEffect(() => {
     const keyboard = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229 || event.defaultPrevented)
@@ -1838,7 +1839,7 @@ function App({ initial }: { initial: Workspace }) {
           return;
         }
         if(event.ctrlKey && event.shiftKey && event.key.toLowerCase()==="m"){event.preventDefault();document.querySelector<HTMLElement>(".model-trigger")?.click();return}
-        if((event.key.toLowerCase()==="n" && !event.shiftKey) || event.shiftKey && event.key.toLowerCase()==="o"){event.preventDefault();void newChat(project.groupId);return}
+        if((event.key.toLowerCase()==="n" && !event.shiftKey) || event.shiftKey && event.key.toLowerCase()==="o"){event.preventDefault();newChatFromShortcut();return}
         if(event.key===","){event.preventDefault();modelSettings.current?.open("general");return}
       }
       if ((event.ctrlKey || event.metaKey) && event.key === "/") {
@@ -1884,7 +1885,7 @@ function App({ initial }: { initial: Workspace }) {
     };
     window.addEventListener("keydown", keyboard);
     return () => window.removeEventListener("keydown", keyboard);
-  }, [task.id, project.groupId, arranging, workspaceView, compact, nav]);
+  }, [task.id, arranging, workspaceView, compact, nav]);
   function resetContext() {
     void window.desktop
       .resetChat(threadAddress(task))

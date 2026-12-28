@@ -1534,7 +1534,9 @@ async function checkVocalEditor(win, js, calls) {
     await nextFrame();
   }
 
-  await click(query(".new-chat-action"));
+  // Use the initial project after the renderer has loaded it. A new-project
+  // click can switch away while the fixture is still importing into this ID.
+  await wait("initial project ready", `!!${query(".edit-song:enabled")}`);
   const id = await wait("active project", active);
   const summary = () => call(id, "summary");
   assert.equal((await summary()).schema_version, "2.0");
@@ -1546,6 +1548,7 @@ async function checkVocalEditor(win, js, calls) {
   const { track_id: trackId, region_id: regionId } = imported;
   const before = await summary();
   assert.equal(before.revision, imported.revision);
+  assert.equal(await js(active), id);
   const vocalEdit = state => state.tracks.find(track => track.track_id === trackId)
     .audio_regions.find(region => region.region_id === regionId).vocal_edit ?? null;
   assert.equal(vocalEdit(before), null);

@@ -146,9 +146,10 @@ async function checkWorkbenchPaste(win) {
   popup.closePopup(win);
 
   async function check(label, type, prefix) {
-    const field = type === "textarea" ? 'document.querySelector(".work textarea")'
+    const field = type === "textarea" ? 'document.querySelector(".work textarea[aria-label=创作想法]")'
       : `(document.querySelector('dialog.provider-page[open] [aria-label=' + JSON.stringify(${JSON.stringify(label)}) + ']') || [...document.querySelectorAll("dialog.provider-page[open] label")].find(l => l.textContent.replace(/\\*/g, "").trim() === ${JSON.stringify(label)})?.querySelector("input"))`;
-    await wait(`!!${field}`);
+    // The composer renders read-only while the initial thread sync is pending.
+    await wait(`${field}?.matches(":read-write")`);
     for (const method of ["Ctrl+V", "Shift+Insert", "native", "context"]) {
       const [actualType, focused, x, y] = await js(`(() => {
         const field = ${field};

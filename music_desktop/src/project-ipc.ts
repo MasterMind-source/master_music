@@ -2247,10 +2247,10 @@ export function installProjects(
     hostActions.dismiss(confirmationToken(event, args));
   });
   ipcMain.handle("confirm-host-action", (event, ...args) => {
-    const token = confirmationToken(event, args);
-    const id = hostActions.project(token);
+    const actionToken = confirmationToken(event, args);
+    const id = hostActions.project(actionToken);
     const origin = visit;
-    return enqueue(id, () => hostActions.confirm(token, () => {
+    return enqueue(id, () => hostActions.confirm(actionToken, () => {
       const entry = sessions.get(id);
       if (origin !== visit || selectedProject !== id || closing || !trustedSender(event) ||
           deleting.has(id) || settling.has(id) || !entry || entry.busyChat ||
