@@ -807,8 +807,8 @@ test("Desktop IPC: disk-authoritative threads, isolated deletion and a settled m
   // failed fork must leave only the source and its lease directory.
   const lock = id + ".threads.lock";
   assert.deepEqual((await fs.readdir(path.dirname(root))).sort(), [id, lock]);
-  assert.deepEqual(await fs.readdir(root + ".threads.lock"), ["writer"]);
-  assert.ok((await fs.lstat(path.join(root + ".threads.lock", "writer"))).isFile());
+  assert.deepEqual(await fs.readdir(root + ".threads.lock"), ["writer.events.json.lock"]);
+  assert.ok((await fs.lstat(path.join(root + ".threads.lock", "writer.events.json.lock"))).isFile());
   const listed = await workspace("listWorkspace");
   assert.deepEqual(listed.projects.map(m => m.project.id), [id]);
   assert.deepEqual(listed.unavailable, []);

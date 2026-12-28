@@ -5,6 +5,8 @@ const { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFil
 const { tmpdir } = require("node:os");
 const { dirname, join } = require("node:path");
 
+const runtime = join(__dirname, "../build/runtime");
+const engine = join(runtime, process.platform === "win32" ? "music-engine.exe" : "music-engine");
 const json = async file => JSON.parse(await readFile(file, "utf8"));
 const save = (file, value) => writeFile(file, JSON.stringify(value));
 const absent = file => assert.rejects(lstat(file), { code: "ENOENT" });
@@ -26,8 +28,8 @@ async function setup(t) {
   const root = await folders.directory(id);
   await mkdir(root, { recursive: true });
   let clock = 100;
-  const { writerLease } = await import("../../music_agent_core/index.ts");
-  const open = (guard = () => true) => createThreadStore(folders, guard, writerLease, () => clock);
+  const { storageLease } = await import("../build/runtime/session.mjs");
+  const open = (guard = () => true) => createThreadStore(folders, guard, file => storageLease(file, runtime), () => clock);
   return { profile, folders, root, id, open, store: open(), tick: time => { clock = time; },
     paths: key => threadPaths(root, key), file: join(root, "threads", "manifest.json") };
 }
@@ -131,6 +133,17 @@ test("unreadable and malformed pending records fail before even attempting to re
   assert.equal((await store.migrateProject(id)).version, 1);
 });
 
+test("the native task-lease helper accepts both catalog and thread locks even on Linux", async t => {
+  const { folders, id, root } = await setup(t);
+  const { createThreadStore } = await import("../src/thread-store.ts");
+  const { writerLease } = await import("../../music_agent_core/index.ts");
+  // Linux normally uses flock, which does not enforce the helper's path contract.
+  const store = createThreadStore(folders, () => true, file => writerLease(file, engine));
+  assert.equal((await store.rebuildWorkspace()).activeProjectId, id);
+  for (const lock of [folders.groupsFile + ".lock", root + ".threads.lock"])
+    assert.ok((await lstat(join(lock, "writer.events.json.lock"))).isFile());
+});
+
 test("ownership refusal, competing writers and damaged manifests cannot initialize over existing state", async t => {
   const { id, root, open, store, file } = await setup(t);
   await assert.rejects(open(() => false).migrateProject(id), /exclusive_required/);
@@ -138,7 +151,7 @@ test("ownership refusal, competing writers and damaged manifests cannot initiali
   const { writerLease } = await import("../../music_agent_core/index.ts");
   const lock = root + ".threads.lock";
   await mkdir(lock);
-  const holder = await writerLease(join(lock, "writer"));
+  const holder = await writerLease(join(lock, "writer.events.json.lock"), engine);
   try {
     await assert.rejects(store.migrateProject(id), /thread_store_busy/);
     await absent(file);
@@ -165,9 +178,9 @@ test("empty legacy locks and a crashed catalog writer do not strand the workspac
   await mkdir(lock);
   const worker = spawn(process.execPath, ["--input-type=module", "-e", `
     import { writerLease } from "../music_agent_core/index.ts";
-    await writerLease(process.argv[1]);
+    await writerLease(process.argv[1], process.argv[2]);
     process.send("ready");
-  `, join(lock, "writer")], { cwd: dirname(__dirname), stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  `, join(lock, "writer.events.json.lock"), engine], { cwd: dirname(__dirname), stdio: ["ignore", "ignore", "inherit", "ipc"] });
   t.after(() => worker.kill());
   const exit = once(worker, "exit");
   const [ready] = await Promise.race([once(worker, "message"), exit]);

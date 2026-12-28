@@ -1344,9 +1344,10 @@ async function checkVocalRetuneComparison(win, js, comparison) {
     } while (Date.now() < deadline);
     throw Error(`Vocal comparison timeout waiting for ${condition}\n${await js("document.body.innerText")}`);
   }
-  await wait(`!!${query(".new-chat-action")}`);
-  await js(`${query(".new-chat-action")}.click()`);
+  // Use the loaded initial project so a pending new-project switch cannot change the owner.
+  await wait(`!!${query(".edit-song:enabled")}`);
   const id = await wait(active);
+  const threadId = await wait("document.querySelector('main')?.dataset.threadId");
   const call = (method, ...args) => js(`window.desktop[${JSON.stringify(method)}](...${JSON.stringify([id, ...args])})`);
   const source = path.join(app.getPath("userData"), "vocal-comparison.wav");
   const wav = vocalEditorWave(48000);
@@ -1366,12 +1367,12 @@ async function checkVocalRetuneComparison(win, js, comparison) {
   // Supply a settled candidate card and use local media for the mocked preview
   // response. Backend isolation and actual candidate audio are covered separately.
   Object.assign(comparison, { id, url: (await call("renderUrl", 0, 1)).url, card: {
-    ...binding, turnId, baseRevision: revision, receipts: [], state: "pending",
+    ...binding, projectId: id, ownerThreadId: threadId, turnId, baseRevision: revision, receipts: [], state: "pending",
     targets: [{ track_id, region_id, ...window, changed_note_ranges: [], vocal_edit: null }],
   } });
   await js(`(async () => {
     const id = ${JSON.stringify(id)};
-    const threadId = document.querySelector('main').dataset.threadId;
+    const threadId = ${JSON.stringify(threadId)};
     const { state } = (await window.desktop.listThreads(id)).find(thread => thread.threadId === threadId);
     await window.desktop.saveThreadDraft(id, threadId, { ...state,
       messages: ['修音试听'], replies: { 0: '候选已就绪' }, turnIds: { 0: ${JSON.stringify(turnId)} },
@@ -1385,6 +1386,7 @@ async function checkVocalRetuneComparison(win, js, comparison) {
     ...binding, ...window, ...(trackIds && { track_ids: trackIds }), bypass_vocal_edit,
   }));
   const ready = `${original}?.readyState >= 1 && ${retuned}?.readyState >= 1`;
+  await wait(`!!${hook("card")}`);
   await wait(ready);
   assert.equal(await js(`!${scope}`), true);
   assert.deepEqual(comparison.requests, expected([track_id]));

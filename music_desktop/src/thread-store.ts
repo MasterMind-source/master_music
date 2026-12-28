@@ -53,7 +53,8 @@ async function locked<T>(acquire: AcquireLease, lock: string, run: () => Promise
   // Reuse empty legacy directories under Main's single-instance / project
   // ownership. Never unlink a lease inode: the kernel releases it on EOF.
   await mkdir(lock, { recursive: true, mode: 0o700 });
-  const file = join(lock, "writer");
+  // The native task-lease helper requires this suffix, unlike Linux flock.
+  const file = join(lock, "writer.events.json.lock");
   if (!(await lstat(lock)).isDirectory() || (await stat(file))?.isFile() === false)
     throw Error("invalid_thread_lock");
   let lease;
