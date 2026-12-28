@@ -852,6 +852,7 @@ test("normal mixer schema stays minimal and the other slim schemas stay static a
   assert.ok(mix.volume_db && mix.pan);
   const receipt = expanded.messages.find(m => m.tool_call_id === "discover-more");
   assert.ok(receipt);
+  assert.equal(expanded.max_tokens ?? expanded.max_completion_tokens, 8192);
   assert.doesNotMatch(wireText(receipt), /"\$(?:ref|defs)"\s*:/);
   const schema = JSON.parse(wireText(receipt)).tool_schemas;
   assert.deepEqual(schema.music_mix, v2ToolDeclarationForModel("music_mix", { mix: "detailed" }).parameters);
@@ -2175,7 +2176,8 @@ test("B2 old batch projection never changes active or archived audit messages", 
   let task;
   const root = await temp(t, () => task?.close());
   const batch = batchHistory();
-  batch.at(-1).content = [block(long)];
+  // Ensure net savings without reusing the batch receipt's leak marker.
+  batch.at(-1).content = [block("已完成批量修改。".repeat(100) + "助手全文末尾")];
   await save(root, "desktop-chat.json", [...batch, ...historyTurns(3)]);
   task = await (await runtime()).openTask(root, resources, process.execPath);
   const model = await modelServer(t, res => answer(res, "收到"));
@@ -2196,6 +2198,9 @@ test("B2 old batch projection never changes active or archived audit messages", 
   assert.deepEqual((await load(root)).archivedMessages.slice(0, 4), batch);
   await task.chat("再继续", model.config, () => {});
   assert.doesNotMatch(JSON.stringify(model.requests.at(-1).request), /"tool_call_id":"batch"|音乐编曲🎵/);
+  const summary = model.requests.at(-1).request.messages.map(wireText).find(text => text.includes("<compaction_summary>"));
+  assert.match(summary, /助手\[1\] 已完成批量修改/);
+  assert.doesNotMatch(summary, /助手全文末尾/);
 });
 
 test("B2 leaves unpaired, unfinished, read-only, failed and recovery batch turns intact", async () => {

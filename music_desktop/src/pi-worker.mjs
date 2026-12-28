@@ -628,6 +628,7 @@ export function createRequestStream(
   // Attach omitted schemas once to the requesting tool's wire result. The
   // host retains the original receipt, and later requests keep this prefix.
   const disclosed = new Set();
+  const pendingSchemas = new Map();
   function schemaDetails(discover) {
     const name = discover ? "music_mix" : "music_revise";
     const tool = message.tools?.find(tool => tool.name === name);
@@ -789,7 +790,15 @@ export function createRequestStream(
       while (overflowBudgets.length) {
         const budget = overflowBudgets.shift();
         const results = new Map(foldedResults);
-        for (const entry of emergencyToolResults(active, emergencyReplay, budget)) {
+        for (let entry of emergencyToolResults(active, emergencyReplay, budget)) {
+          // Fold the receipt, but count the one-time schema in the candidate
+          // until the model has actually received it.
+          const schemas = pendingSchemas.get(entry.toolCallId);
+          if (schemas) {
+            const [block] = entry.content;
+            const text = JSON.stringify({ ...JSON.parse(block.text), tool_schemas: schemas });
+            entry = { ...entry, content: [{ ...block, text }] };
+          }
           const earlier = results.get(entry.toolCallId);
           if (!earlier || estimateTokens(entry) < estimateTokens(earlier)) results.set(entry.toolCallId, entry);
         }
@@ -1074,6 +1083,7 @@ export function createRequestStream(
                   Math.min(4, measured / Math.max(1, raw)),
                 );
               publish(outbound, measured, raw);
+              pendingSchemas.clear();
               failure = undefined;
               recordPhase("settled");
               meter.finish("succeeded");
@@ -1239,7 +1249,10 @@ export function createRequestStream(
         focused = false;
         if (!result.isError) {
           const schemas = schemaDetails(discover);
-          if (schemas) return { ...result.result, tool_schemas: schemas };
+          if (schemas) {
+            pendingSchemas.set(result.id, schemas);
+            return { ...result.result, tool_schemas: schemas };
+          }
         }
       }
       return result.result;
