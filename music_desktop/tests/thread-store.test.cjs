@@ -133,15 +133,31 @@ test("unreadable and malformed pending records fail before even attempting to re
   assert.equal((await store.migrateProject(id)).version, 1);
 });
 
-test("the native task-lease helper accepts both catalog and thread locks even on Linux", async t => {
-  const { folders, id, root } = await setup(t);
-  const { createThreadStore } = await import("../src/thread-store.ts");
-  const { writerLease } = await import("../../music_agent_core/index.ts");
-  // Linux normally uses flock, which does not enforce the helper's path contract.
-  const store = createThreadStore(folders, () => true, file => writerLease(file, engine));
-  assert.equal((await store.rebuildWorkspace()).activeProjectId, id);
-  for (const lock of [folders.groupsFile + ".lock", root + ".threads.lock"])
-    assert.ok((await lstat(join(lock, "writer.events.json.lock"))).isFile());
+test("installed storage leases work with an empty PATH and protect deletion until release", async t => {
+  const { folders, id, root, open, profile } = await setup(t);
+  const { withProjectStorage, storageLease } = await import("../build/runtime/session.mjs");
+  const owner = join(root + ".threads.lock", "desktop.events.json.lock");
+  const previous = process.env.PATH;
+  process.env.PATH = join(profile, "empty-path");
+  try {
+    await withProjectStorage(root, runtime, async active => {
+      const store = open(active);
+      assert.equal((await store.rebuildWorkspace()).activeProjectId, id);
+      for (const lock of [folders.groupsFile + ".lock", root + ".threads.lock"])
+        assert.ok((await lstat(join(lock, "writer.events.json.lock"))).isFile());
+      await absent(join(root, "desktop.events.json.lock"));
+      await store.deleteProject(id, { confirmProjectId: id });
+      await absent(root);
+      assert.ok(active());
+      assert.ok((await lstat(owner)).isFile());
+      await assert.rejects(storageLease(owner, runtime), /task owner lease unavailable/);
+    });
+    const next = await storageLease(owner, runtime);
+    await next.close();
+  } finally {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+  }
 });
 
 test("ownership refusal, competing writers and damaged manifests cannot initialize over existing state", async t => {

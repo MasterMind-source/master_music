@@ -13,7 +13,7 @@ import type { MixOptions } from "./desktop-types.ts";
 import { mixCategories, mixAlignment, objectiveAudit, mixerSnapshot, mixChanges, mixReason, mixContext } from "./mix-evidence.ts";
 import { projectError, projectTransactions, type VocalPreviewPublisher } from "./candidate-project.ts";
 import { isProjectId, projectFolders } from "./project-folders.ts";
-import { createThreadStore, threadPaths } from "./thread-store.ts";
+import { createThreadStore, projectLeaseFile, threadPaths } from "./thread-store.ts";
 import { continuationJournal, finishContinuation, pendingExportKeys, requireSettledHistory, sameSelection, stageContinuation, verifyDisk } from "./chat-settlement.ts";
 import type { ChatToolEvent, ThreadManifest, RecoverySource, RecoveryConfirmation, RecoveryVerification } from "./desktop-types.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -193,13 +193,29 @@ type ProjectSlot = { root: string; opening: Promise<ProjectSession>; closing?: P
 const projects = new Map<string, ProjectSlot>();
 
 export function storageLease(file: string, resources: string) {
-  const binary = process.platform === "linux" ? undefined
-    : join(resources, process.platform === "win32" ? "music-engine.exe" : "music-engine");
-  return writerLease(file, binary);
+  // Installed apps cannot rely on flock or shell tools being on PATH.
+  return writerLease(file, join(resources, process.platform === "win32" ? "music-engine.exe" : "music-engine"));
 }
 
-function projectStorageLease(root: string, resources: string) {
-  return storageLease(join(root, "desktop.events.json.lock"), resources);
+async function projectStorageLease(root: string, resources: string) {
+  const local = join(root, "desktop.events.json.lock");
+  if (!isProjectId(basename(root))) return storageLease(local, resources);
+  const owner = await storageLease(await projectLeaseFile(root), resources);
+  try {
+    // An older helper may still own the in-tree file after an upgrade.
+    // Check it under the new lock, which stays held through recursive removal.
+    const legacy = await diskFile(local);
+    if (legacy) {
+      if (!legacy.isFile()) throw Error("invalid_project_lock");
+      const previous = await storageLease(local, resources);
+      await previous.close();
+      if (previous.active()) throw Error("task owner lease unavailable");
+    }
+    return owner;
+  } catch (error) {
+    await owner.close();
+    throw error;
+  }
 }
 
 export async function withProjectStorage<T>(root: string, resources: string, work: (ownsProject: () => boolean) => Promise<T>) {

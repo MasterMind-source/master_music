@@ -49,14 +49,24 @@ async function json(file: string) {
 
 type AcquireLease = (file: string) => Promise<{ close(): Promise<void> }>;
 
-async function locked<T>(acquire: AcquireLease, lock: string, run: () => Promise<T>) {
+async function leaseFile(lock: string, name: string) {
   // Reuse empty legacy directories under Main's single-instance / project
   // ownership. Never unlink a lease inode: the kernel releases it on EOF.
   await mkdir(lock, { recursive: true, mode: 0o700 });
-  // The native task-lease helper requires this suffix, unlike Linux flock.
-  const file = join(lock, "writer.events.json.lock");
+  const file = join(lock, name + ".events.json.lock");
   if (!(await lstat(lock)).isDirectory() || (await stat(file))?.isFile() === false)
     throw Error("invalid_thread_lock");
+  return file;
+}
+
+// Project ownership spans thread writes and recursive deletion. Keep both
+// independent kernel locks outside the tree being deleted, including on Windows.
+export function projectLeaseFile(root: string) {
+  return leaseFile(root + ".threads.lock", "desktop");
+}
+
+async function locked<T>(acquire: AcquireLease, lock: string, run: () => Promise<T>) {
+  const file = await leaseFile(lock, "writer");
   let lease;
   for (let attempt = 0; ; attempt++) {
     try {

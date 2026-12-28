@@ -712,6 +712,23 @@ test(
   },
 );
 
+test("Desktop IPC: deletion respects a live legacy project owner and can retry after release", async t => {
+  const { profile, call } = await projectIpc(t);
+  const { storageLease } = await import("../build/runtime/session.mjs");
+  const id = randomUUID();
+  const root = path.join(profile, "tasks", id);
+  const remove = () => call(id, "deleteProject", { projectId: id, confirmDeleteProject: true });
+  await fs.mkdir(root, { recursive: true });
+  const legacy = await storageLease(path.join(root, "desktop.events.json.lock"), runtime);
+  try {
+    await assert.rejects(remove(), /task owner lease unavailable/);
+    assert.ok(legacy.active());
+    assert.deepEqual(await fs.readdir(root), ["desktop.events.json.lock"]);
+  } finally { await legacy.close(); }
+  await remove();
+  await assert.rejects(fs.lstat(root), { code: "ENOENT" });
+});
+
 test("Desktop IPC: disk-authoritative threads, isolated deletion and a settled media fork", { timeout: 60000 }, async t => {
   const { profile, call, workspace, record, invoke, trusted } = await projectIpc(t);
   const { monoWaveHeader } = require("../dist/native-audio");
@@ -807,8 +824,9 @@ test("Desktop IPC: disk-authoritative threads, isolated deletion and a settled m
   // failed fork must leave only the source and its lease directory.
   const lock = id + ".threads.lock";
   assert.deepEqual((await fs.readdir(path.dirname(root))).sort(), [id, lock]);
-  assert.deepEqual(await fs.readdir(root + ".threads.lock"), ["writer.events.json.lock"]);
-  assert.ok((await fs.lstat(path.join(root + ".threads.lock", "writer.events.json.lock"))).isFile());
+  const locks = ["desktop.events.json.lock", "writer.events.json.lock"];
+  assert.deepEqual((await fs.readdir(root + ".threads.lock")).sort(), locks);
+  for (const name of locks) assert.ok((await fs.lstat(path.join(root + ".threads.lock", name))).isFile());
   const listed = await workspace("listWorkspace");
   assert.deepEqual(listed.projects.map(m => m.project.id), [id]);
   assert.deepEqual(listed.unavailable, []);
@@ -862,5 +880,6 @@ test("Desktop IPC: disk-authoritative threads, isolated deletion and a settled m
   assert.equal((await call(id, "summary")).tracks.length, 1);
   await call(id, "deleteProject", { projectId: id, confirmDeleteProject: true });
   await absent(root);
+  assert.deepEqual((await fs.readdir(root + ".threads.lock")).sort(), locks);
   assert.deepEqual((await workspace("listWorkspace")).projects.map(m => m.project.id), [forkId]);
 });

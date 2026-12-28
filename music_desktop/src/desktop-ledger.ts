@@ -41,7 +41,7 @@ export function desktopLedger(directory: string, task: string, binary: string, c
   let group = writers.get(directory);
   if (!group) {
     const listeners = new Set<() => void>();
-    const writer = new RunLedger(directory, { binary: process.platform === "linux" ? undefined : binary,
+    const writer = new RunLedger(directory, { binary,
       onGap: () => { for (const notify of listeners) notify(); } });
     group = { writer, listeners };
     writers.set(directory, group);
