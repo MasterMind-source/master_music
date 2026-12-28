@@ -124,8 +124,12 @@ export function cacheWorkspace(workspace: Pick<ThreadWorkspace, "groups" | "acti
   } catch { /* The manifest has already committed. Storage may be disabled or full. */ }
 }
 
-export function byLastAccess<T extends { lastAccessedAt: number }>(items: readonly T[]) {
-  return [...items].sort((a, b) => b.lastAccessedAt - a.lastAccessedAt);
+export function byLastAccess<T extends {
+  lastAccessedAt: number; archived?: boolean; status?: "active" | "archived";
+}>(items: readonly T[]) {
+  // Manifest threads use status, while renderer tasks carry the archived flag.
+  const archived = (item: T) => Number(item.archived ?? (item.status === "archived"));
+  return [...items].sort((a, b) => b.lastAccessedAt - a.lastAccessedAt || archived(a) - archived(b));
 }
 
 export function migrateBlueprint(task: SavedTask): Task {

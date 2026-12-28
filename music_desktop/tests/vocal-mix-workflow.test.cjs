@@ -43,15 +43,25 @@ function vocalWav() {
   return wav;
 }
 
-async function diskSnapshot(directory, projectLock) {
-  const entries = await fs.readdir(directory, { recursive: true, withFileTypes: true });
-  // The native session holds a mandatory lock on this sidecar on Windows.
-  const snapshotEntries = entries.filter(entry => !entry.isFile() || path.join(entry.parentPath, entry.name) !== projectLock);
-  return Object.fromEntries(await Promise.all(snapshotEntries.map(async entry => {
-    const file = path.join(entry.parentPath, entry.name);
-    const value = entry.isDirectory() ? null : entry.isSymbolicLink() ? await fs.readlink(file) : hash(await fs.readFile(file));
-    return [path.relative(directory, file), value];
-  })));
+async function diskSnapshot(directory) {
+  const snapshot = Object.create(null);
+  async function visit(dir) {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    await Promise.all(entries.map(async entry => {
+      // Windows can deny reads of native lock files, including those under *.threads.lock.
+      if (entry.name.endsWith(".lock")) return;
+      const file = path.join(dir, entry.name);
+      const key = path.relative(directory, file);
+      if (entry.isDirectory()) {
+        snapshot[key] = null;
+        await visit(file);
+      } else {
+        snapshot[key] = entry.isSymbolicLink() ? await fs.readlink(file) : hash(await fs.readFile(file));
+      }
+    }));
+  }
+  await visit(directory);
+  return snapshot;
 }
 
 function measureFloatWav(wav, TruePeakMeter) {
@@ -129,7 +139,6 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
   const ref = await fs.readFile(path.join(root, "desktop-project-ref"), "utf8");
   const projectDir = path.join(root, ref);
   const project = path.join(projectDir, "project.mproj.json");
-  const projectLock = path.join(path.dirname(projectDir), `.${path.basename(projectDir)}.headless_engine.lock`);
   const exportCancelDir = path.join(root, ".tmp", "export-cancel");
   await fs.mkdir(exportCancelDir, { recursive: true, mode: 0o700 });
   const previewParent = await fs.realpath(tmpdir());
@@ -146,7 +155,7 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
   }
   async function snapshot() {
     return {
-      live: await task.summary(), history: await task.listVersions(), disk: await diskSnapshot(root, projectLock),
+      live: await task.summary(), history: await task.listVersions(), disk: await diskSnapshot(root),
       target: await diskSnapshot(destination),
     };
   }

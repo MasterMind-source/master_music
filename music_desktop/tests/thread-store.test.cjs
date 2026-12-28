@@ -250,6 +250,25 @@ test("thread CRUD isolates history, drafts and cursors, persists visits, and pre
   assert.deepEqual(await order(), [first, second]);
 });
 
+test("same-tick archive ranks the replacement first in search before and after switching", async t => {
+  const { id, store, tick } = await setup(t);
+  const { byLastAccess } = await import("../src/workspace-task.ts");
+  const first = (await store.migrateProject(id)).activeThreadId;
+  tick(210);
+  await store.switchThread(id, first);
+  const archived = await store.archiveThread(id, first);
+  const replacement = archived.activeThreadId;
+  const searchOrder = manifest => byLastAccess(manifest.threads.map(thread => ({
+    id: thread.threadId, lastAccessedAt: thread.lastAccessedAt, archived: thread.status === "archived",
+  }))).map(task => task.id);
+  assert.deepEqual(archived.threads.map(thread => thread.lastAccessedAt), [210, 210]);
+  assert.deepEqual(searchOrder(archived), [replacement, first]);
+  assert.deepEqual(searchOrder(await store.switchThread(id, replacement)), [replacement, first]);
+  assert.deepEqual((await store.listThreads(id)).map(thread => thread.threadId), [replacement, first]);
+  tick(220);
+  assert.deepEqual(searchOrder(await store.accessThread(id, first)), [first, replacement]);
+});
+
 test("archiving or deleting the final active thread creates a fresh conversation in the original project", async t => {
   const { id, root, store, paths } = await setup(t);
   const { loadChatHistory, emptyHistory } = await import("../src/context-manager.ts");

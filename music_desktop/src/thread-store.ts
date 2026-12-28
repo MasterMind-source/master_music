@@ -293,6 +293,7 @@ export function createThreadStore(folders: ProjectFolders, exclusive: Exclusive,
       if (m.activeThreadId === threadId) {
         const next = byLastAccess(m.threads).find(t => t.status === "active") ?? fresh("新对话", time);
         if (!m.threads.includes(next)) m.threads.push(next);
+        next.lastAccessedAt = time;
         m.activeThreadId = next.threadId;
       }
       if (remove && m.defaultThreadId === threadId) m.defaultThreadId = m.activeThreadId;
