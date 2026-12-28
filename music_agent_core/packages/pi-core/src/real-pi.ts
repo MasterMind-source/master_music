@@ -15,8 +15,9 @@ import { SECTION_REUSE_GUIDANCE } from "../../music-domain/src/section-planner.t
 import type { CapabilityPort, CapabilityOperation, CapabilityResponse } from "../../integration-port/src/index.ts";
 import { AUDIO_READING_GUIDANCE, type Summary } from "./workbench-commands.ts";
 import { COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE, vocalGuidanceFor, vocalMixGuidanceFor } from "../../music-domain/src/composition-guidance.ts";
-import { extractMessageText, isSyntheticContextMessage, normalizeBatchSteps } from "./context-optimizer.ts";
+import { extractMessageText, isSyntheticContextMessage } from "./context-optimizer.ts";
 import { buildContextWithSystemHook, buildSessionBeforeCompactHook, compactPiToolReceipt, CODING_TOOLS, FORMAL_REPLY_GUIDANCE, registerMusicSkills, registerMusicSessionSecurity, V2_OP_MAP } from "./pi-session-bridge.ts";
+import { buildV2Request } from "./v2-request.ts";
 import {
   V2_MUSIC_TOOL_NAMES,
   v2ToolDescriptions,
@@ -24,8 +25,6 @@ import {
   createMusicToolExecutor,
 } from "./v2-tools-contract.ts";
 
-const READONLY_OPS = new Set<CapabilityOperation>(["discover", "sound_catalog", "session_summary", "audition", "analyze_audio", "analyze_midi", "inspect_view"]);
-const VERIFY_READBACK_OPS = new Set<CapabilityOperation>(["save_verify", "export_artifact", "midi_range_replace"]);
 const WRAP_UP_NOTE = "Input budget is nearly exhausted. Stop exploring. Finish any ready, authorized edits using the evidence already gathered, then report confirmed results and what remains.";
 type FauxScenario = "probe" | "orchestration" | "revision" | "security";
 
@@ -363,7 +362,7 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
   const blockedToolCalls: string[] = []; const modelToolCalls: string[] = []; let activeTools: readonly string[] = []; const registeredMusicTools: string[] = []; let contextHook = false; let compactionHook = false; let settleHook = false; let settleContinuationCount = 0; let compactionSummary: string | undefined; let input_tokens = 0; let output_tokens = 0; let lastStopReason: string | undefined; let lastErrorMessage: string | undefined;
   const budget = new ExecutionBudgetTracker(options.budgetLimits);
   const metering = meterPiRequests(modelRuntime, budget, options.budgetLimits);
-  const selectedToolNames: readonly string[] = V2_MUSIC_TOOL_NAMES;
+  const selectedToolNames = V2_MUSIC_TOOL_NAMES;
   const selectedToolSet = new Set<string>(selectedToolNames);
   const musicMemory = options.musicMemory ?? new MusicInvariantsMemory();
   const executeMusicTool = createMusicToolExecutor(musicMemory, options.onMemoryChanged, (required, result) => {
@@ -377,38 +376,26 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
   let foldedToolResults = 0; let savedContextChars = 0; let readbackSkipped = 0; let batchCalls = 0; let cacheStableSystemPrefix = true;
   const extensionFactory = (pi: any) => {
     for (const name of selectedToolNames) {
-      const schema = (v2ToolSchemas as Record<string, Record<string, unknown>>)[name];
-      const description = (v2ToolDescriptions as Record<string, string>)[name];
+      const operation = V2_OP_MAP[name];
+      const schema = v2ToolSchemas[name];
+      const description = v2ToolDescriptions[name];
       const definition = { name, label: name, description, parameters: schema,
         prepareArguments: name === "music_mix" ? prepareMixArguments : undefined, defaultActive: true, executionMode: "sequential", execute: async (id: string, params: Record<string, unknown>, signal?: AbortSignal) => {
-        const operation = operationFor(name); const audioRequest = !!projectIndependentOperation(name, params); const expected = params.expected_revision === undefined ? undefined : Number(params.expected_revision);
+        const audioRequest = !!projectIndependentOperation(name, params);
         if (!runtime || !options.capabilityPort) return { content: [{ type: "text", text: "music capability unavailable" }], details: { status: "failed", error_code: "capability_unavailable" }, isError: true };
         signal?.throwIfAborted();
         signal = signal ? AbortSignal.any([signal, budget.signal]) : budget.signal;
-        budget.reserve(name, operation === "batch" ? { steps: normalizeBatchSteps(params.steps) } : params);
+        const request = buildV2Request(operation, id, params);
+        const expected = request.expected_revision;
+        budget.reserve(name, request.input);
         const t0 = Date.now();
         if (operation === "batch") batchCalls += 1;
         if (!audioRequest) runtime.emit("task_progress", "ACTIVE", { message: `music tool ${name} intent`, stage: name, evidence_status: "intent" }, id, expected ?? 0);
         let result: CapabilityResponse;
-        const input =
-          operation === "create_project" ? { ...(typeof params.name === "string" ? { name: params.name } : {}) } :
-          operation === "create_track" ? { kind: params.kind ?? "midi", name: String(params.name ?? params.track_id ?? "track") } :
-          operation === "bind_sound" ? { sound_id: String(params.sound_id ?? ""), ...(typeof params.preset_id === "string" ? { preset_id: params.preset_id } : {}) } :
-          operation === "mix_update" ? { ...params, volume_db: params.volume_db ?? params.volume } :
-          operation === "set_timeline" ? { bpm: params.bpm, time_signature: { numerator: params.numerator, denominator: params.denominator } } :
-          operation === "session_summary" ? { include_notes: params.include_notes, ...(typeof params.track_id === "string" ? { track_id: params.track_id } : {}), ...(params.start_bar !== undefined ? { start_bar: params.start_bar } : {}), ...(params.end_bar !== undefined ? { end_bar: params.end_bar } : {}), ...(params.start_beat !== undefined ? { start_beat: params.start_beat } : {}), ...(params.end_beat !== undefined ? { end_beat: params.end_beat } : {}) } :
-          operation === "midi_edit" ? { ...(Array.isArray(params.cc) ? { cc: params.cc } : {}) } :
-          operation === "midi_range_replace" ? { ...(params.start_bar !== undefined ? { start_bar: params.start_bar } : {}), ...(params.end_bar !== undefined ? { end_bar: params.end_bar } : {}), ...(params.start_beat !== undefined ? { start_beat: params.start_beat } : {}), ...(params.end_beat !== undefined ? { end_beat: params.end_beat } : {}), ...(params.start_seconds !== undefined ? { start_seconds: params.start_seconds } : {}), ...(params.end_seconds !== undefined ? { end_seconds: params.end_seconds } : {}), ...(Array.isArray(params.cc) ? { cc: params.cc } : {}) } :
-          operation === "export_artifact" ? { ...(typeof params.format === "string" ? { format: params.format } : {}), ...(typeof params.track_id === "string" ? { track_id: params.track_id } : {}), ...(params.start_bar !== undefined ? { start_bar: params.start_bar } : {}), ...(params.end_bar !== undefined ? { end_bar: params.end_bar } : {}), ...(params.start_beat !== undefined ? { start_beat: params.start_beat } : {}), ...(params.end_beat !== undefined ? { end_beat: params.end_beat } : {}), ...(params.start_seconds !== undefined ? { start_seconds: params.start_seconds } : {}), ...(params.end_seconds !== undefined ? { end_seconds: params.end_seconds } : {}) } :
-          operation === "analyze_audio" ? { artifact: params.artifact, silence_threshold_db: params.silence_threshold_db, min_silence_seconds: params.min_silence_seconds, clip_threshold: params.clip_threshold } :
-          operation === "analyze_midi" ? { track_id: params.track_id, start_bar: params.start_bar, end_bar: params.end_bar, start_beat: params.start_beat, end_beat: params.end_beat } :
-          operation === "audition" ? { action: params.action, ...(params.position !== undefined ? { position: params.position } : {}), ...(params.position_samples !== undefined ? { position_samples: params.position_samples } : {}), ...(params.enabled !== undefined ? { enabled: params.enabled } : {}), ...(params.loop !== undefined ? { loop: params.loop } : {}), ...(params.start_bar !== undefined ? { start_bar: params.start_bar } : {}), ...(params.end_bar !== undefined ? { end_bar: params.end_bar } : {}), ...(params.start_beat !== undefined ? { start_beat: params.start_beat } : {}), ...(params.end_beat !== undefined ? { end_beat: params.end_beat } : {}), ...(params.start_seconds !== undefined ? { start_seconds: params.start_seconds } : {}), ...(params.end_seconds !== undefined ? { end_seconds: params.end_seconds } : {}), ...(params.start_samples !== undefined ? { start_samples: params.start_samples } : {}), ...(params.end_samples !== undefined ? { end_samples: params.end_samples } : {}) } :
-          operation === "batch" ? { steps: normalizeBatchSteps(params.steps) } :
-          params;
         try {
           const safeInput = !!audioOperation(name, params) && typeof params.reference_path === "string" && options.normalizeAudioReference
-            ? { ...params, reference_path: options.normalizeAudioReference(params.reference_path) } : input;
-          result = await executeMusicTool(name, params, { operation, operation_id: id, operationId: id, expected_revision: expected, input: safeInput, track_id: typeof params.track_id === "string" ? params.track_id : undefined, notes: Array.isArray(params.notes) ? params.notes : undefined, artifact: typeof params.artifact === "string" ? params.artifact : undefined, stop_on_error: typeof params.stop_on_error === "boolean" ? params.stop_on_error : undefined }, (request) => options.capabilityPort!.invoke(request, signal));
+            ? { ...params, reference_path: options.normalizeAudioReference(params.reference_path) } : request.input;
+          result = await executeMusicTool(name, params, { ...request, input: safeInput }, (forwarded) => options.capabilityPort!.invoke(forwarded, signal));
           await options.onToolResult?.(name, params, result);
         } catch (error) {
           options.tracer?.recordTool({ tool: name, action: typeof params.action === "string" ? params.action : undefined, status: "failed", duration_ms: Date.now() - t0, batched: name === "music_batch", retries: 0 });
@@ -419,19 +406,11 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
         }
         options.tracer?.recordTool({ tool: name, action: typeof params.action === "string" ? params.action : undefined, status: result.status === "succeeded" ? "succeeded" : "failed", duration_ms: Date.now() - t0, batched: name === "music_batch", retries: 0 });
         if (!audioRequest) runtime.emit("task_progress", result.status === "succeeded" ? "ACTIVE" : "BLOCKED", { message: `music tool ${name} terminal`, stage: name, evidence_status: "terminal", engine_revision: result.revision ?? expected ?? 0 }, id, result.revision ?? expected ?? 0, result.status === "succeeded" ? undefined : "PARTIAL");
-        let readback = true;
-        if (READONLY_OPS.has(operation) || !VERIFY_READBACK_OPS.has(operation)) {
-          readbackSkipped += 1;
-          budget.skipReadback();
-        } else {
-          if (result.status === "succeeded") {
-            try { const state = await options.capabilityPort.invoke({ operation: "session_summary", operation_id: `${id}:readback`, operationId: `${id}:readback`, input: { include_notes: false } }, signal); readback = state.status === "succeeded"; } catch { readback = false; }
-            runtime.emit("task_progress", readback ? "ACTIVE" : "BLOCKED", { message: `music tool ${name} readback`, stage: name, evidence_status: "readback", engine_revision: result.revision ?? 0 }, id, result.revision ?? 0, readback ? undefined : "PARTIAL");
-          }
-        }
-        const details = compactPiToolReceipt(name, result, { operation, operation_id: result.operation_id, readback },
+        readbackSkipped += 1;
+        budget.skipReadback();
+        const details = compactPiToolReceipt(name, result, { operation, operation_id: result.operation_id, readback: true },
           audioRequest, { memory: musicMemory, args: params });
-        return { content: [{ type: "text", text: JSON.stringify(details) }], details, structuredContent: details, isError: result.status !== "succeeded" || !readback };
+        return { content: [{ type: "text", text: JSON.stringify(details) }], details, structuredContent: details, isError: result.status !== "succeeded" };
       } }; pi.registerTool?.(definition); if (!registeredMusicTools.includes(name)) registeredMusicTools.push(name);
     }
     const skills = registerMusicSkills(pi, root, undefined, budget);

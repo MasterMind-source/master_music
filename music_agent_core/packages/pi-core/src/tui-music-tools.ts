@@ -7,8 +7,8 @@ import { withExponentialBackoff } from "../../runtime-core/src/resilience.ts";
 import type { RuntimeEngine } from "../../runtime-core/src/runtime.ts";
 import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
 import type { ExecutionTracer } from "../../runtime-core/src/trace.ts";
-import { normalizeBatchSteps } from "./context-optimizer.ts";
 import { compactPiToolReceipt, V2_OP_MAP } from "./pi-session-bridge.ts";
+import { buildV2Request } from "./v2-request.ts";
 import { V2_MUSIC_TOOL_NAMES, v2ToolDescriptions, v2ToolSchemas, isReadOnlyMusicTool, type createMusicToolExecutor } from "./v2-tools-contract.ts";
 import type { WorkbenchCommands } from "./workbench-commands.ts";
 
@@ -54,9 +54,10 @@ export function registerWorkbenchTools(
         if (ctx?.ui) setActiveUi(ctx.ui);
         if (signal?.aborted) return { content: [{ type: "text", text: "turn_cancelled" }],
           details: { status: "failed", error_code: "turn_cancelled" }, isError: true };
+        const request = buildV2Request(operation, id, params);
         if (budget) {
           signal = signal ? AbortSignal.any([signal, budget.signal]) : budget.signal;
-          budget.reserve(name, operation === "batch" ? { steps: normalizeBatchSteps(params.steps) } : params);
+          budget.reserve(name, request.input);
         }
         if (!options.capabilityPort) {
           return {
@@ -67,26 +68,15 @@ export function registerWorkbenchTools(
         }
         const audioRequest = !!projectIndependentOperation(name, params);
         const t0 = Date.now();
-        const expected = params.expected_revision === undefined ? undefined : Number(params.expected_revision);
-        const input = operation === "batch" ? { steps: normalizeBatchSteps(params.steps) } : params;
+        const expected = request.expected_revision;
         if (!audioRequest) options.runtime.emit("task_progress", "ACTIVE", { message: `tool ${name} intent`, stage: name, evidence_status: "intent" }, id, expected ?? 0);
         let retries = 0;
         try {
           const safeInput = !!audioOperation(name, params) && typeof params.reference_path === "string" && options.mcpWorkspace
             ? { ...params, reference_path: toAuthorizedAudioRef(params.reference_path, options.allowedAudioDirs ?? [], options.mcpWorkspace) }
-            : input;
-          const result = await executeMusicTool(name, params, {
-            operation,
-            operation_id: id,
-            operationId: id,
-            expected_revision: expected,
-            input: safeInput,
-            track_id: typeof params.track_id === "string" ? params.track_id : undefined,
-            notes: Array.isArray(params.notes) ? params.notes : undefined,
-            artifact: typeof params.artifact === "string" ? params.artifact : undefined,
-            stop_on_error: typeof params.stop_on_error === "boolean" ? params.stop_on_error : undefined,
-          }, async (request) => {
-            const invokeOnce = () => options.capabilityPort!.invoke(request, signal);
+            : request.input;
+          const result = await executeMusicTool(name, params, { ...request, input: safeInput }, async (forwarded) => {
+            const invokeOnce = () => options.capabilityPort!.invoke(forwarded, signal);
             if (audioRequest || !isReadOnlyMusicTool(name, params) || !isRetryableMusicToolOp(operation, params)) return invokeOnce();
             const r = await withExponentialBackoff(invokeOnce, {
               maxRetries: 2,
