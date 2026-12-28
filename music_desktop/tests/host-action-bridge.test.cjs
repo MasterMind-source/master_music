@@ -43,17 +43,23 @@ test("only a complete final assistant reply from this worker turn can propose", 
   assert.equal(finalHostAction(done(assistant(json)), true), undefined);
 });
 
-test("one standalone proposal block may have short prose but no wrappers, duplicate keys or extra fields", () => {
+test("one standalone proposal block may have bounded prose but no wrappers, duplicate keys or extra fields", () => {
   const blend = { kind: "blend", params: { styleIds: ["pop_ballad", "jazz_swing"] } };
   const save = { kind: "reference", params: { operation: "save", assetId: "preview-1" } };
   assert.deepEqual(extract("先给个方案思路。\n\n请点击确认。\n\n" + encode(blend) + "\n\n可以再调整比例。"), blend);
   assert.deepEqual(extract("将参考预览 `synthetic-motif` 保存到本机。\r\n" + encode(save)), save);
   assert.deepEqual(extract(json + "\n请先确认。"), action);
-  for (const block of [json + "\n" + encode(save), json + "\n{}", "[\n" + json + "\n]",
+  const retune = { kind: "vocalRetune", params: { trackId: "lead", regionId: "take" } };
+  const explanation = "已核对片段中的第一处持续音，候选只降低该音的音高，保留颤音和伴奏。".repeat(15) + "\n";
+  assert.deepEqual(extract(explanation + encode(retune)), retune);
+  const boundary = "🎵".repeat(1023) + "。\n";
+  assert.deepEqual(extract(boundary + json), action);
+  assert.equal(extract(boundary + json + "\n请确认。"), undefined);
+  for (const block of [explanation + json + "\n" + encode(save), json + "\n{}", "[\n" + json + "\n]",
     '{"hostAction":' + JSON.stringify(save) + ',' + json.slice(1),
     encode({ ...action, params: { ...action.params, path: "/outside" } }),
     JSON.stringify({ hostAction: action, token: "fake" }), "> " + json, "    " + json,
-    "```json\n" + json + "\n```", "说明".repeat(150) + "\n" + json])
+    "```json\n" + json + "\n```"])
     assert.equal(extract("请确认。\n" + block + "\n等待确认。"), undefined);
 });
 

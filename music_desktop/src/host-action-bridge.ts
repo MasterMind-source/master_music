@@ -107,7 +107,7 @@ function proposalBlock(text: string) {
   const before = text.slice(0, start), after = text.slice(end + 1);
   if (before && !before.endsWith("\n") || after.trim() && !/^[ \t]*\r?\n/u.test(after)) return;
   const prose = before + after;
-  if (prose.length > 256 || /[{}\[\]]|`{3}|~{3}|^\s*>|^ {4}|^\t|hostAction/mu.test(prose)) return;
+  if (prose.length > 2048 || /[{}\[\]]|`{3}|~{3}|^\s*>|^ {4}|^\t|hostAction/mu.test(prose)) return;
   return text.slice(start, end + 1);
 }
 
