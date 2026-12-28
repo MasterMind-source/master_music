@@ -87,6 +87,30 @@ function canonicalAction(value: unknown): HostAction | undefined {
   }
 }
 
+// User constraints can only narrow dispatch. They never select an action,
+// supply its arguments or authorize a tool. Ignore model text and history.
+export function confirmationLimits(request: string) {
+  const text = request.normalize("NFKC").toLowerCase().replace(/[\s,。;]+/gu, "")
+    .replace(/(?:不需要|无需|不用|不要|不做)(?:生成|出|做)?(?:隔离|混音|等响)?(?:候选|确认卡|a\/b)/gu, "");
+  const consent = /先确认(?:再|后|$)|(?:先|等|经|待)(?:让|给|请|由)?我确认|我确认后|确认后再|确认卡|confirmfirst|myapproval|askmefirst/u.test(text);
+  const preview = /候选|a\/b|candidate/u.test(text);
+  const consultation = !consent && !preview && /(?:怎么|如何)修音|只(?:想听|说说|给)修音建议/u.test(text);
+  const isolated = preview && /隔离|等响|混音|去齿音|de-?ess|mix|loudness/u.test(text);
+  return { beforeLive: consent || consultation || isolated, beforeDraft: consent || consultation, consultation };
+}
+
+// Accept a single unquoted JSON block on its own lines. Never search for a
+// valid sub-object inside a malformed, wrapped or multi-proposal response.
+function proposalBlock(text: string) {
+  const start = text.indexOf("{"), end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return;
+  const before = text.slice(0, start), after = text.slice(end + 1);
+  if (before && !before.endsWith("\n") || after.trim() && !/^[ \t]*\r?\n/u.test(after)) return;
+  const prose = before + after;
+  if (prose.length > 256 || /[{}\[\]]|`{3}|~{3}|^\s*>|^ {4}|^\t|hostAction/mu.test(prose)) return;
+  return text.slice(start, end + 1);
+}
+
 type Message = { role: string; turnId?: string; source?: unknown; stopReason?: unknown; content: string | { type: string; text?: string }[] };
 export function finalHostAction(terminal: { type: string; current?: Message[]; failure?: unknown }, readOnly: boolean) {
   // current is the worker's fresh agent run. Neither aggregate delta text nor
@@ -100,9 +124,14 @@ export function finalHostAction(terminal: { type: string; current?: Message[]; f
   const parts = typeof last.content === "string" ? [{ type: "text", text: last.content }]
     : last.content.filter(part => part?.type !== "thinking");
   const text = parts[0]?.text;
-  if (parts.length !== 1 || parts[0]?.type !== "text" || typeof text !== "string" || !text.startsWith("{") || text.length > 4096) return;
+  if (parts.length !== 1 || parts[0]?.type !== "text" || typeof text !== "string" || text.length > 4096) return;
+  const block = proposalBlock(text);
+  if (!block) return;
   try {
-    const reply: unknown = JSON.parse(text);
+    const reply: unknown = JSON.parse(block);
+    // JSON.parse collapses duplicate properties. Allowlisted actions contain
+    // no colons in their string values, so a lost key is always detectable.
+    if (block.split(":").length !== JSON.stringify(reply).split(":").length) return;
     if (fields(reply, "hostAction")) return canonicalAction(reply.hostAction);
   } catch { /* Invalid proposals remain plain text. */ }
 }

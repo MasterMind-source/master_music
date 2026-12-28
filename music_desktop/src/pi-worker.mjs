@@ -133,12 +133,21 @@ function turnGuidance(message) {
     ...(message.hostActions && !readOnly ? [
       '需要用户授权的操作仅可在最终回复中单独输出一个 JSON 对象，例如 {"hostAction":{"kind":"restyle","params":{"styleId":"jazz_swing"}}}。不加引号或代码围栏，不声称已执行。禁止用工具或程序代为交付文件。',
       "可提议 reference(operation=pick/list/get/save，后两者需 assetId)、style(operation=list/get/blueprint/arranger_list/arranger_get，单项需 id)、blend(styleIds)、transcribe(可选 assetId)、restyle(styleId)、optimizeMix(隔离候选，可选 targetTrackIds)、vocalRetune(trackId,regionId)、exportVocalBundle(deliverables,vocalTrackIds，可选 masterTrimDb,tailSeconds)。不提供路径或授权参数。",
+      "普通直接混音可用 music_mix。要求隔离混音候选、等响 A/B 或主唱去齿音优化候选时，只读核对音轨后直接提议 optimizeMix，参数仅可含 targetTrackIds。宿主确认后才把原请求交给 mixOnly 执行。禁止在提议回合用 music_mix、批量或程序先调电平、挂效果或写工程。",
+      "修音咨询只读答疑。用户要求先确认再修音或生成候选时，按授权用 music_inspect(view=vocal_edits)、music_analyze(mode=vocal_notes) 核对片段、音高和持续音，直接提议 vocalRetune，仅传 trackId、regionId。本轮禁止 music_revise(action=vocal_patch) 暂存或锁定候选。确认生成与试听后采纳是两次独立决定。未要求事先确认的直接修音可按指南暂存隔离候选。",
     ] : []),
+    ...(message.confirmedVocalTarget ? ["宿主已确认生成选定片段的修音候选，仅按原请求在隔离候选内暂存，等待用户采纳。"] : []),
     xml("reply_style", resolveReplyStyle(style)),
   ];
+  if (message.confirmationLimits?.consultation)
+    return prompt.join("\n\n") + "\n本轮只读答疑，不得暂存修音候选或提出执行请求。";
+  if (message.confirmationLimits?.beforeDraft)
+    return prompt.join("\n\n") + "\n本轮等待用户确认，只可查询和提议，不得写入或暂存。";
   const text = message.text ?? "";
   const retune = message.vocalTask ? "\n\n" + VOCAL_GUIDANCE : vocalGuidanceFor(text);
   // Keep inferred retune guidance in the user tail without preselecting a host workflow.
+  if (message.confirmationLimits?.beforeLive)
+    return prompt.join("\n\n") + retune + "\n仅可隔离试听，禁止修改实时工程。";
   const mix = retune ? "" : vocalMixGuidanceFor(text, message.state.tracks);
   return prompt.join("\n\n") + mix + (retune || vocalGuidanceFor(text, message.state.tracks));
 }

@@ -1,5 +1,5 @@
 import { budgetScoreMessages, detachScores, newerScore } from "./score-budget.ts";
-import { finalHostAction, type CompletedProposal } from "./host-action-bridge.ts";
+import { confirmationLimits, finalHostAction, type CompletedProposal } from "./host-action-bridge.ts";
 import { describeError, isMixErrorCode } from "./error-codes.ts";
 import {
   ExecutionBudgetTracker, type AttemptUsage, type ExecutionBudgetLimits, createSkillStore, createTurnSkills,
@@ -1056,6 +1056,8 @@ export async function createDesktopChat(
     host?.beginTurn();
     const vocalTurn = !options.readOnly && options.vocalTask === "vocal-retune";
     const target = options.vocalTarget;
+    // Only the host-bound child has already received consent for this target.
+    const limits = confirmationLimits(target ? "" : text);
     const composing = !vocalTurn && isCompositionTurn(text, options, history);
     const vocalProject = host?.vocalCandidate;
     const budget = new ExecutionBudgetTracker({
@@ -1300,7 +1302,9 @@ export async function createDesktopChat(
             type: "prompt", creationMode: turn.creationMode, timing: timing || !!process.env.MUSIC_LIFECYCLE_LOG, readOnly: options.readOnly,
             text,
             replyStyle,
-            hostActions: !!options.onHostAction && !options.readOnly,
+            hostActions: !!options.onHostAction && !options.readOnly && !limits.consultation,
+            confirmationLimits: limits,
+            confirmedVocalTarget: !!target,
             recoveredWrites: confirmedWrites.slice(),
             history: historyForWorker(history),
             assetSummary,
@@ -1457,6 +1461,19 @@ export async function createDesktopChat(
     } else if (peak?.true_peak_warning === "measurement_unavailable") {
       warning = "\n本次混音的真峰值计量不可用。";
     }
+    let action = workerStarted && options.onHostAction && !uncertainWrite && !turn.cancelled
+      ? finalHostAction(terminal, !!options.readOnly || limits.consultation) : undefined;
+    // A candidate must start from the untouched turn snapshot. A vocal
+    // transaction does not advance the live revision, so check it separately.
+    if (action && (turn.vocalCard || (action.kind === "optimizeMix" || action.kind === "vocalRetune") &&
+        settlements.some(s => s.wrote))) {
+      const message = turn.vocalCard
+        ? "本轮已暂存修音候选，请先试听并采纳或放弃。未重复发起确认。"
+        : "本轮已写入实时工程，未生成候选确认卡。请核对版本记录后重新发起。";
+      terminal.text = message;
+      terminal.current!.at(-1)!.content = message;
+      action = undefined;
+    }
     const answer = (terminal.text ?? partial) + warning;
     if (warning) {
       try { onDelta(warning); } catch { /* The confirmed edit and outcome remain authoritative. */ }
@@ -1576,10 +1593,8 @@ export async function createDesktopChat(
     mark("turn-finished", { status });
     if (status === "aborted") return { paused: true };
     if (status === "failed") reportFailure();
-    if (workerStarted && options.onHostAction && projectGeneration && initialSnapshot && !options.signal?.aborted &&
-        !uncertainWrite && !turn.vocalCard) {
-      const action = finalHostAction(terminal, !!options.readOnly);
-      if (action) options.onHostAction({ action, generation: projectGeneration,
+    if (action && !warning && options.onHostAction && projectGeneration && initialSnapshot && !options.signal?.aborted) {
+      options.onHostAction({ action, generation: projectGeneration,
         revision: snapshotRevision ?? initialSnapshot.revision });
     }
     return answer;
@@ -1770,6 +1785,10 @@ export async function createDesktopChat(
               pendingCorrections.delete(event.seq);
               if (item && event.ok) {
                 turn.activity.corrections.push(item.text);
+                const additional = confirmationLimits(item.text);
+                limits.beforeLive ||= additional.beforeLive;
+                limits.beforeDraft ||= additional.beforeDraft;
+                limits.consultation ||= additional.consultation;
                 onSyncChange?.();
                 item.resolve();
               } else item?.reject(Error("当前回合已结束，纠正未送达"));
@@ -2001,7 +2020,6 @@ export async function createDesktopChat(
         if (binding && (binding.session_generation !== projectGeneration || binding.project_revision !== expected))
           unsafe = true;
         if (continuing && unsafe) throw Error("continuation_state_changed");
-        const denied = !localSkill && permissionError(m.name, params, !!options.readOnly, true);
         const vocalPatch = m.name === "music_revise" && params.action === "vocal_patch";
         const vocalPreview = m.name === "music_audition_render" && params.action === "preview_vocal";
         const vocalRead = m.name === "music_analyze" && params.mode === "vocal_notes" ||
@@ -2009,6 +2027,11 @@ export async function createDesktopChat(
         // Consultation reads the live snapshot. Only a patch can open a draft.
         // The isolation latch survives loss of its transaction and is never inferred from prose.
         const vocalTool = vocalPatch || vocalPreview || vocalRead && turn.vocalIsolated;
+        // This preflight also covers normalized batches and every PTC subcall.
+        // A request for an isolated audition alone still allows direct retuning.
+        const defer = vocalTool ? limits.beforeDraft : limits.beforeLive;
+        const denied = !localSkill && (permissionError(m.name, params, !!options.readOnly, true) ||
+          defer && permissionError(m.name, params, true) && "desktop_host_confirmation_required");
         const liveWrite = !localSkill && !isReadOnlyMusicTool(m.name, params);
         const write = liveWrite && !vocalTool && !vocalTurn && !turn.vocalIsolated;
         const saving = isSave(m.name, params);

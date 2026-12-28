@@ -24,7 +24,7 @@ const extract = content => finalHostAction(done(assistant(content)), false);
 const deliverables = ["master", "instrumental", "vocal_dry", "vocal_wet"];
 const bundle = { action: "render_bundle", directory: "output", deliverables, vocal_track_ids: ["lead"] };
 
-test("only a complete, standalone final assistant reply from this worker turn can propose", () => {
+test("only a complete final assistant reply from this worker turn can propose", () => {
   assert.deepEqual(extract([{ type: "thinking" }, { type: "text", text: json }]), action);
   for (const type of ["delta", "thinking", "aborted", "failure", "tool", "history", "ptc"])
     assert.equal(finalHostAction({ ...done(assistant(json)), type, text: json }, false), undefined);
@@ -41,6 +41,20 @@ test("only a complete, standalone final assistant reply from this worker turn ca
     { ...done(assistant(json)), failure: { code: "failed" } }, { type: "done", text: json },
   ]) assert.equal(finalHostAction(event, false), undefined);
   assert.equal(finalHostAction(done(assistant(json)), true), undefined);
+});
+
+test("one standalone proposal block may have short prose but no wrappers, duplicate keys or extra fields", () => {
+  const blend = { kind: "blend", params: { styleIds: ["pop_ballad", "jazz_swing"] } };
+  const save = { kind: "reference", params: { operation: "save", assetId: "preview-1" } };
+  assert.deepEqual(extract("先给个方案思路。\n\n请点击确认。\n\n" + encode(blend) + "\n\n可以再调整比例。"), blend);
+  assert.deepEqual(extract("将参考预览 `synthetic-motif` 保存到本机。\r\n" + encode(save)), save);
+  assert.deepEqual(extract(json + "\n请先确认。"), action);
+  for (const block of [json + "\n" + encode(save), json + "\n{}", "[\n" + json + "\n]",
+    '{"hostAction":' + JSON.stringify(save) + ',' + json.slice(1),
+    encode({ ...action, params: { ...action.params, path: "/outside" } }),
+    JSON.stringify({ hostAction: action, token: "fake" }), "> " + json, "    " + json,
+    "```json\n" + json + "\n```", "说明".repeat(150) + "\n" + json])
+    assert.equal(extract("请确认。\n" + block + "\n等待确认。"), undefined);
 });
 
 test("workflow selectors are bounded, canonical and never accept paths or self-authorization", () => {
@@ -170,7 +184,7 @@ async function chatFixture(t, readOnly, steps, reply, { host, vocalTask, text = 
   // A budget reminder can follow the tool result in the same request.
   const receipts = requests.slice(1).map((request, index) =>
     wireText(request.messages.find(message => message.tool_call_id === "step-" + (index + 1))));
-  return { calls, proposals, receipts, state: chat.syncState() };
+  return { calls, proposals, receipts, state: chat.syncState(), requests };
 }
 
 test("ordinary, nested batch and real QuickJS calls cannot dispatch delivery or host-only execution", async t => {
@@ -311,14 +325,17 @@ async function ipcFixture(t, pick = () => ({ canceled: true, filePaths: [] })) {
   const ask = (turnId = randomUUID(), readOnly = false) => call("chat", "核对当前工程", undefined, turnId, undefined, readOnly);
   await call("providerSave", { ...config, id: "fixture", name: "local", protocol: "openai-completions" });
   await call("providerActivate", "fixture");
-  async function propose(kind, params, text = "核对当前工程") {
+  async function requestProposal(kind, params, text) {
     reply = encode({ kind, params });
+    return call("chat", text, undefined, randomUUID(), undefined, false);
+  }
+  async function propose(kind, params, text = "核对当前工程") {
     const count = cards.length;
-    assert.equal(await call("chat", text, undefined, randomUUID(), undefined, false), reply);
+    assert.equal(await requestProposal(kind, params, text), reply);
     assert.equal(cards.length, count + 1);
     return cards.at(-1).token;
   }
-  return { profile, root: path.join(profile, "tasks", id), call, ask, propose, confirm, handlers, cards, event, id, sender, requests, script };
+  return { profile, root: path.join(profile, "tasks", id), call, ask, requestProposal, propose, confirm, handlers, cards, event, id, sender, requests, script };
 }
 
 test("trusted IPC issues only after settlement, never on replay, and revokes on navigation or cancellation", async t => {
@@ -587,16 +604,55 @@ function patchFor({ track_id, region_id, revision }, digest) {
 test("vocal consultations use only live reads, including the guided entry and advice mode", async t => {
   for (const [readOnly, vocalTask] of [[false, undefined], [false, "vocal-retune"], [true, undefined]]) {
     let opened = 0;
-    const { calls, state, receipts } = await chatFixture(t, readOnly, [...vocalReads,
-      ...(readOnly ? [patchFor({ ...target, revision: 3 }, "a".repeat(64))] : [])], undefined, {
-      text: "人声音准怎么样？只说说修音建议。", vocalTask,
+    const { calls, state, receipts, proposals } = await chatFixture(t, readOnly, [...vocalReads,
+      patchFor({ ...target, revision: 3 }, "a".repeat(64))],
+      encode({ kind: "vocalRetune", params: { trackId: "voice", regionId: "take" } }), {
+      text: vocalTask ? "人声音准怎么样？只说说修音建议。" : "一般应该怎么修音才能自然一些？", vocalTask,
       host: { vocalCandidate: { async begin() { opened++; throw Error("unexpected draft"); } } },
     });
     assert.equal(opened, 0);
+    assert.deepEqual(proposals, []);
     assert.equal(state.vocalCandidate, undefined);
     assert.deepEqual(calls.map(([name]) => name), ["music_inspect", "music_analyze"]);
-    if (readOnly) assert.match(receipts.at(-1), /read_only_explanation/);
+    assert.match(receipts.at(-1), readOnly ? /read_only_explanation/ : /desktop_host_confirmation_required/);
   }
+});
+
+test("isolated mix preflight denies live tool, batch and PTC writes before a single proposal", async t => {
+  const update = { action: "update", track_id: "voice", volume_db: -2 };
+  const mix = { kind: "optimizeMix", params: { targetTrackIds: ["voice"] } };
+  const { calls, proposals, receipts, requests } = await chatFixture(t, false, [
+    ["music_inspect", { view: "audio_regions", track_id: "voice" }],
+    ["music_mix", update],
+    ["music_batch", { steps: [{ op: "music_inspect", view: "summary" }, { op: "music_mix", ...update }] }],
+    ["music_program", { code: 'return call("music_mix",' + JSON.stringify(update) + ')' }],
+  ], "请确认目标主唱轨。\n" + encode(mix), {
+    text: "给合成主唱插入温和的 De-esser，再给我等响 A/B 试听的隔离候选。实际加上效果，伴奏保持。",
+  });
+  assert.match(JSON.stringify(requests[0].messages), /禁止在提议回合用 music_mix/);
+  assert.deepEqual(calls.map(([name]) => name), ["music_inspect"]);
+  assert.equal(receipts.length, 4);
+  for (const receipt of receipts.slice(1)) assert.match(receipt, /desktop_host_confirmation_required/);
+  assert.deepEqual(proposals, [{ action: mix, revision: 3, generation: "g" }]);
+});
+
+test("prior consent permits vocal analysis but cannot open a draft, even via PTC", async t => {
+  const patch = patchFor({ ...target, revision: 3 }, "a".repeat(64));
+  const retune = { kind: "vocalRetune", params: { trackId: "voice", regionId: "take" } };
+  let opened = 0;
+  const { calls, proposals, receipts, state, requests } = await chatFixture(t, false, [
+    ...vocalReads, patch, ["music_program", { code: 'return call("music_revise",' + JSON.stringify(patch[1]) + ')' }],
+  ], encode(retune), {
+    text: "请测第一处持续音，把它轻轻降 25 音分。先让我确认，再做隔离试听候选，我会自己采纳。",
+    host: { vocalCandidate: { async begin() { opened++; throw Error("unexpected draft"); } } },
+  });
+  assert.match(JSON.stringify(requests[0].messages), /直接提议 vocalRetune/);
+  assert.equal(opened, 0);
+  assert.equal(state.vocalCandidate, undefined);
+  assert.deepEqual(calls.map(([name]) => name), ["music_inspect", "music_analyze"]);
+  assert.equal(receipts.length, 4);
+  for (const receipt of receipts.slice(2)) assert.match(receipt, /desktop_host_confirmation_required/);
+  assert.deepEqual(proposals, [{ action: retune, revision: 3, generation: "g" }]);
 });
 
 test("a retune opens isolation before staging and never switches to live writes after reconnect", async t => {
@@ -658,6 +714,28 @@ async function importVoice({ profile, call }) {
   return { ...sample, digest: createHash("sha256").update(bytes).digest("hex") };
 }
 
+test("a live edit or an already staged vocal cannot be followed by an empty confirmation card", async t => {
+  const fixture = await ipcFixture(t);
+  const { call, script, requestProposal, cards } = fixture;
+  const sample = await importVoice(fixture);
+  const { track_id, region_id, revision, digest } = sample;
+  script(["music_mix", { action: "update", track_id, volume_db: -2 }]);
+  const live = await requestProposal("optimizeMix", { targetTrackIds: [track_id] }, "直接混音，调整主唱电平，不做候选，不需要确认卡。");
+  assert.match(live, /已写入实时工程/);
+  const after = await call("summary");
+  assert.equal(after.revision, revision + 1);
+  assert.equal(after.tracks[0].mix.volume_db, -2);
+  assert.equal((await call("syncState")).lastTurnOutcome.text, live);
+  assert.deepEqual(cards, []);
+
+  script(patchFor({ ...sample, revision: after.revision }, digest));
+  const staged = await requestProposal("vocalRetune", { trackId: track_id, regionId: region_id }, "请直接生成隔离修音候选。");
+  assert.match(staged, /已暂存修音候选/);
+  assert.equal((await call("syncState")).vocalCandidate.state, "pending");
+  assert.equal((await call("summary")).revision, after.revision);
+  assert.deepEqual(cards, []);
+});
+
 test("confirmed mix is mixOnly with owned loudness-matched A/B, adoption binds native four-form delivery", async t => {
   let directory, picks = 0;
   const fixture = await ipcFixture(t, options => {
@@ -683,7 +761,11 @@ test("confirmed mix is mixOnly with owned loudness-matched A/B, adoption binds n
   const project = path.join(root, await readFile(path.join(root, "desktop-project-ref"), "utf8"), "project.mproj.json");
   const before = await readFile(project);
   const intent = "给我一版低频收紧的候选混音";
+  script(adjust(-2));
   const token = await propose("optimizeMix", { targetTrackIds: [track_id] }, intent);
+  assert.equal(cards.at(-1).revision, initial.revision);
+  assert.equal((await call("summary")).revision, initial.revision);
+  assert.deepEqual(await readFile(project), before);
   assert.equal((await call("syncState")).candidateOwner, undefined);
   const index = requests.length;
   script(adjust(-9));
@@ -741,7 +823,11 @@ test("confirmed retune restricts its target, adoption refreshes the next proposa
   const { track_id: trackId, region_id: regionId, revision, digest } = sample;
   const file = path.join(root, await readFile(path.join(root, "desktop-project-ref"), "utf8"), "project.mproj.json");
   const before = await readFile(file);
-  const token = await propose("vocalRetune", { trackId, regionId });
+  script(patchFor(sample, digest));
+  const token = await propose("vocalRetune", { trackId, regionId }, "请先确认，再修音并生成试听候选。");
+  assert.equal((await call("syncState")).vocalCandidate, undefined);
+  assert.equal((await call("syncState")).candidateOwner, undefined);
+  assert.deepEqual(await readFile(file), before);
   script(["music_mix", { action: "update", track_id: trackId, volume_db: -9 }],
     patchFor({ ...sample, region_id: "other" }, digest), patchFor(sample, digest));
   const result = await confirm(token);
